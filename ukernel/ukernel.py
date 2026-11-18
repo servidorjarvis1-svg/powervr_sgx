@@ -103,6 +103,12 @@ VIS_WORDS = (0x37, 0x38, 0x39, 0x3a, 0x3c, 0x3d, 0x3e, 0x3f)
 VIS_COUNT = 0x35
 CR_ISP_VISTEST_VISIBLE0 = 0x498
 assert not (VIS and (FRAMEPROF or WAIT_LOG or CCB_TRACE or TMR_LOG)), "UK_VIS shares their control-block words"
+# Occlusion-query results (docs/GL3.md H5): the render details' word RD_VIS_RESULTS (byte 0x1c0,
+# in the structure's unused tail) holds 0 or the device address of 8 words the kernel set aside for
+# this render. At every completion, partial (OOM) ones too since each 3D start clears the counters,
+# the eight EUR_CR_ISP_VISTEST_VISIBLE0..7 are ADDED to those words, as the DDK's
+# VisibilityQueryAccumulator does. A render the kernel asks nothing of (word 0) costs two loads.
+RD_VIS_RESULTS = 0x1c0 // 4
 FP_TICK = 0x3b
 FP_TA_KICK, FP_TA_FIN, FP_3D_KICK, FP_3D_FIN = 0x37, 0x38, 0x39, 0x3a
 # Running totals (words 0x3d-0x3f are free; 0x40 is hostctl). Two host reads 5 s apart give the averages
@@ -2228,6 +2234,25 @@ def build(a):
     # Walk the render's HW device sync list, set each destination's write-ops-complete
     # to pending+1 (docs/UKERNEL.md §5), tear the render down, and interrupt the host.
     a.label("render_complete")
+    # the visibility counters into the render's results block, when it has one
+    if OVERLAP:
+        a.i(f"ld.a.d r0, r17, #{TD_RD} [moe]")
+    else:
+        a.i(f"ld.a.d r0, r17, #{SC_RD} [moe]")
+    a.i("wdf")
+    a.i(f"ld.a.d r1, r0, #{RD_VIS_RESULTS} [moe]")
+    a.i("wdf")
+    a.i("test.and.eq p0, r1, r1")                     # no results block -> skip
+    a.i("(p0) ba vis_results_done")
+    for n in range(8):
+        a.i(f"ldr r4, #{(CR_ISP_VISTEST_VISIBLE0 + 4 * n) // 4}")
+        a.i(f"ld.a.d r5, r1, #{n} [moe]")
+        a.i("wdf")
+        a.i("test.iadd32.ne p2, r5, r5, r4")          # results[n] += VISIBLE<n>, all 32 bits
+        a.i(f"st.a.d r1, #{n}, r5 [moe]")
+    a.i("idf")
+    a.i("wdf")
+    a.label("vis_results_done")
     if VIS:
         # this render's visibility counters, as the 3D left them (cleared at its start)
         for n, w in enumerate(VIS_WORDS):
