@@ -92,6 +92,17 @@ WAIT_LOG = os.environ.get("UK_WAITLOG") == "1"
 # words, which are separate build flags.) ~1 ms resolution; a free-running GPU counter would give sub-ms if one
 # proves readable.
 FRAMEPROF = os.environ.get("UK_FRAMEPROF") == "1"
+# Visibility counters (occlusion queries, docs/GL3.md H5): UK_VIS=1 copies the ISP's eight
+# EUR_CR_ISP_VISTEST_VISIBLE0..7 counters (0x498-0x4b4; the 3D start clears them, D3_CONST's
+# 0x494 = 0xff) at every render's completion into control-block words 0x37-0x3a and 0x3c-0x3f
+# (VISIBLE0-3, 4-7: the last render's), and counts the renders in 0x35. Host-readable through
+# debugfs ctlblk. A test of what the counters hold: off by default (byte-identical production
+# image); the words are FRAMEPROF's, WAIT_LOG's and CCB_TRACE's, so it builds alone.
+VIS = os.environ.get("UK_VIS") == "1"
+VIS_WORDS = (0x37, 0x38, 0x39, 0x3a, 0x3c, 0x3d, 0x3e, 0x3f)
+VIS_COUNT = 0x35
+CR_ISP_VISTEST_VISIBLE0 = 0x498
+assert not (VIS and (FRAMEPROF or WAIT_LOG or CCB_TRACE or TMR_LOG)), "UK_VIS shares their control-block words"
 FP_TICK = 0x3b
 FP_TA_KICK, FP_TA_FIN, FP_3D_KICK, FP_3D_FIN = 0x37, 0x38, 0x39, 0x3a
 # Running totals (words 0x3d-0x3f are free; 0x40 is hostctl). Two host reads 5 s apart give the averages
@@ -2217,6 +2228,13 @@ def build(a):
     # Walk the render's HW device sync list, set each destination's write-ops-complete
     # to pending+1 (docs/UKERNEL.md §5), tear the render down, and interrupt the host.
     a.label("render_complete")
+    if VIS:
+        # this render's visibility counters, as the 3D left them (cleared at its start)
+        for n, w in enumerate(VIS_WORDS):
+            a.i(f"ldr r4, #{(CR_ISP_VISTEST_VISIBLE0 + 4 * n) // 4}"); a.i("wdf")
+            a.st_sa(SA_SELF, w, 4)
+        a.i(f"ld.a.d r4, r17, #{VIS_COUNT} [moe]"); a.i("wdf")
+        a.i("imae r4, r4, #1, #1 [t2=u32]"); a.st_sa(SA_SELF, VIS_COUNT, 4)
     if FRAMEPROF:
         a.i(f"ld.a.d r4, r17, #{FP_TICK} [moe]"); a.i("wdf"); a.st_sa(SA_SELF, FP_3D_FIN, 4)  # frameprof: 3D finished
         a.i(f"ld.a.d r5, r17, #{FP_3D_KICK} [moe]"); a.i("wdf")
