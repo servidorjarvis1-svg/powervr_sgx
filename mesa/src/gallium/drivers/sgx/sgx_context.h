@@ -416,8 +416,17 @@ struct sgx_context {
    unsigned instance, base_instance;
    bool warned_shader, warned_prim, warned_blend, warned_varyings, warned_cube,
       warned_frag_depth;
+   /* occlusion queries in the ISP's visibility registers (sgx_state.c): each
+    * register's last frame (kick) in use, so no other query takes it in that
+    * frame */
+   uint32_t vis_reg_seq[8];
+   bool vis_reg_used[8];
 };
 
+struct sgx_query;
+/* the active occlusion query's register for a draw (sgxws_state.vis), and
+ * whether its fragment program discards (the ISP doesn't count those) */
+uint8_t sgx_vis_draw(struct sgx_context *ctx, bool discards);
 /* the blend state's render target for the pass being drawn (rt_index) */
 static inline unsigned
 sgx_blend_rt(const struct sgx_blend *b, unsigned rt_index)
