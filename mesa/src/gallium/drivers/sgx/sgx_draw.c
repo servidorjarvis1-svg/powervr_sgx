@@ -1263,7 +1263,14 @@ fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
          if (t && w < 8) {
             size_t stride = sgx_tex_offset(t, 0, 1) - sgx_tex_offset(t, 0, 0);
 
-            sgx_tex_words(view, w < 4 ? ss : &fetch_sampler, tw);
+            /* a cube without a power-of-two side: the words of one of its
+             * faces read as a 2D texture of the side, the program moving the
+             * address on to the face (sgx_program.c lower_npot_cube) */
+            if ((sgx_drv_debug & SGX_DEBUG_NPOT_CUBE) &&
+                sgx_tex_npot_cube(t) && w < 4)
+               sgx_tex_words_face(view, ss, tw);
+            else
+               sgx_tex_words(view, w < 4 ? ss : &fetch_sampler, tw);
             tw[2] += (uint32_t)(view->u.tex.first_layer * stride);
             word = tw[w & 3];
          } else if (t && w == 8) {
@@ -2336,13 +2343,20 @@ sgx_draw_vbo_impl(struct pipe_context *pctx, const struct pipe_draw_info *info,
             continue;
          /* stopgap: no layout is known for NPOT cube faces, and sampling one
           * of 16 texels or more, or its mipmaps, locks the 3D (piglit cubemap
-          * npot: a recovery a draw) */
-         if (view && view->texture->target == PIPE_TEXTURE_CUBE &&
-             !util_is_power_of_two_or_zero(view->texture->width0) &&
-             (view->texture->width0 >= 16 ||
-              (samplers[unit] &&
-               samplers[unit]->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
-               view->u.tex.last_level > view->u.tex.first_level))) {
+          * npot: a recovery a draw).  A fragment program that samples the
+          * faces as 2D textures (sgx_program.c lower_npot_cube) reads level 0
+          * of each face, which has no cube layout: that draw goes on; a
+          * mipmapped one doesn't (the program's address is the base level's) */
+         bool cube_npot = view && view->texture->target == PIPE_TEXTURE_CUBE &&
+                          !util_is_power_of_two_or_zero(view->texture->width0);
+         bool cube_mips =
+            cube_npot && samplers[unit] &&
+            samplers[unit]->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
+            view->u.tex.last_level > view->u.tex.first_level;
+
+         if (cube_npot &&
+             (cube_mips || (view->texture->width0 >= 16 &&
+                            !(stage == 0 && (fs->npot_cube >> unit & 1))))) {
             if (!ctx->warned_cube)
                fprintf(
                   stderr,

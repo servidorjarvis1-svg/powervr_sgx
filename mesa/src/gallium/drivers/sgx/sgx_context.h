@@ -266,6 +266,9 @@ struct sgx_pipe_shader {
     * (sgx_tex_level_select, npot_levels), and the ones of them that blend
     * two levels (LINEAR_MIPMAP_*) */
    uint32_t npot, npot_lin;
+   /* fragment: the units bound to a cube map whose side isn't a power of two,
+    * sampled as one 2D texture a face (sgx_program.c lower_npot_cube) */
+   uint32_t npot_cube;
    /* the format of the buffer texture bound to each unit, which texelFetch
     * unpacks (lower_tbo); PIPE_FORMAT_NONE: none, which reads 0 */
    uint16_t buf_fmt[PIPE_MAX_SAMPLERS];

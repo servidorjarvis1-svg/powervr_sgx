@@ -1083,12 +1083,25 @@ sgx_tex_plane_format(const struct pipe_resource *prsc)
    return prsc ? ((const struct sgx_resource *)prsc)->plane_format : 0;
 }
 
-void
-sgx_tex_words(const struct pipe_sampler_view *view,
-              const struct pipe_sampler_state *sampler, uint32_t t[4])
+/* The four DOUTT words: of the view's texture as it is, or (face) of one
+ * face of a cube map read as a 2D texture of its own (sgx_tex_words_face) */
+static void
+tex_words(const struct pipe_sampler_view *view,
+          const struct pipe_sampler_state *sampler, uint32_t t[4], bool face)
 {
    const struct pipe_resource *prsc = view->texture;
    const struct sgx_resource *res = (const struct sgx_resource *)prsc;
+   /* a face is its own 2D texture: a cube map's surfaces have no wrap modes
+    * (GL ES 2.0 3.7.4), they clamp at their edges */
+   struct pipe_sampler_state clamp_ss;
+
+   if (face && sampler) {
+      clamp_ss = *sampler;
+      clamp_ss.wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+      clamp_ss.wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+      sampler = &clamp_ss;
+   }
+   bool cube = prsc->target == PIPE_TEXTURE_CUBE && !face;
    /* a word chain's words come back unchanged through 0x0c, never filtered
     * (sgx_tex_word_chain) */
    bool chain = sgx_tex_word_chain(prsc);
@@ -1096,9 +1109,8 @@ sgx_tex_words(const struct pipe_sampler_view *view,
    /* A view from a later base level (GL_TEXTURE_BASE_LEVEL) of a 2D texture
     * starts at that level: the levels after it follow it as they follow
     * level 0 (TEX.md "Mipmaps"), so it reads as a texture of that size */
-   unsigned base = prsc->target != PIPE_TEXTURE_CUBE && res->texture
-                      ? view->u.tex.first_level
-                      : 0;
+   unsigned base = !cube && !face && res->texture ? view->u.tex.first_level
+                                                     : 0;
    unsigned w = u_minify(prsc->width0, base), h = u_minify(prsc->height0, base);
    bool volume = sgx_tex_volume(prsc);
    /* a linear (NPOT) texture's levels aren't a chain the sampler knows (the
@@ -1106,11 +1118,11 @@ sgx_tex_words(const struct pipe_sampler_view *view,
     * locks the 3D (piglit fbo-generatemipmap-formats NPOT): its base level;
     * an NPOT volume's levels are stored apart (sgx_tex_volume) */
    bool flat = sgx_tex_flat_chain(prsc);
-   bool mips = sampler && sampler->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
+   bool mips = !face && sampler &&
+               sampler->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
                view->u.tex.last_level > base &&
                (volume ? vol_pot(prsc)
-                       : prsc->target == PIPE_TEXTURE_CUBE || twiddled(w, h) ||
-                            flat ||
+                       : cube || twiddled(w, h) || flat ||
                             !sgx_screen(prsc->screen)->core->npot_mip_hangs);
 
    sgx_pack(&t[0], TEXSTATE_WORD0, t0)
@@ -1135,7 +1147,9 @@ sgx_tex_words(const struct pipe_sampler_view *view,
    /* T1: a cube map's layout from a DDK capture */
    sgx_pack(&t[1], TEXSTATE_WORD1, t1)
    {
-      t1.layout = prsc->target == PIPE_TEXTURE_CUBE ? SGX_TEXSTATE_LAYOUT_CUBE
+      /* a face is a 2D texture of its own: its words must be LINEAR even
+       * though the resource is a cube (lower_npot_cube) */
+      t1.layout = cube ? SGX_TEXSTATE_LAYOUT_CUBE
                   : volume || flat ? SGX_TEXSTATE_LAYOUT_VOLUME
                   : twiddled(w, h) ? SGX_TEXSTATE_LAYOUT_TWIDDLED
                                    : SGX_TEXSTATE_LAYOUT_LINEAR;
@@ -1147,7 +1161,7 @@ sgx_tex_words(const struct pipe_sampler_view *view,
    sgx_pack(&t[2], TEXSTATE_WORD2, t2)
    {
       t2.address =
-         SGX_DEV_ADDR(sgx_tex_uses_cube0(view, sampler) && res->cube0.va
+         SGX_DEV_ADDR(cube && sgx_tex_uses_cube0(view, sampler) && res->cube0.va
                          ? res->cube0.va
                          : res->bo.va + sgx_tex_offset(prsc, base, 0));
    }
@@ -1284,4 +1298,18 @@ sgx_tex_level_word(const struct pipe_sampler_view *view,
    alone.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
    sgx_tex_words(&one, &alone, t);
    return t[w == 2 ? 3 : w];
+}
+
+void
+sgx_tex_words(const struct pipe_sampler_view *view,
+              const struct pipe_sampler_state *sampler, uint32_t t[4])
+{
+   tex_words(view, sampler, t, false);
+}
+
+void
+sgx_tex_words_face(const struct pipe_sampler_view *view,
+                   const struct pipe_sampler_state *sampler, uint32_t t[4])
+{
+   tex_words(view, sampler, t, true);
 }
