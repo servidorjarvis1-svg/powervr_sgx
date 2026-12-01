@@ -606,9 +606,15 @@ lower_tex_array(nir_builder *b, nir_tex_instr *tex, void *data)
  * the base level: an NPOT face's levels are at chain offsets the sampler
  * doesn't chain (sgx_tex_words_face says no mipmaps), so a LOD or bias one
  * keeps the cube form (the payload that would need the level in the
- * program's address is in the design).  Needs the native integers (the
- * address arithmetic; the state from the texture_handle source, as
+ * program's address is in the design).  The filter is the program's too: the
+ * LOD the TPU works out for the 2D sample lands at or under 0 on a face of
+ * this kind, so a footprint of over a texel a pixel (a minified face) would
+ * take its magnification filter.  Needs the native integers (the address
+ * arithmetic; the state from the texture_handle source, as
  * lower_tex_array). */
+static nir_def *cube_lod(nir_builder *b, nir_tex_instr *tex, nir_def *coord,
+                         nir_def *dx, nir_def *dy);
+
 static bool
 lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -657,6 +663,31 @@ lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
       nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, sc, ma), 1.0f), 0.5f);
    nir_def *v =
       nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, tc, ma), 1.0f), 0.5f);
+   nir_def *uv = nir_vec2(b, u, v);
+   /* log2 of the footprint, from the direction's own coarse derivatives
+    * (cube_lod, as lower_dep_lod computes it for a cube sample): GL takes the
+    * minification filter when it is over 0 and the magnification one
+    * otherwise.  The TPU's own for the 2D sample lands at 0 or under on a
+    * face of this kind (measured: a face of 15 texels drawn over 14 pixels, a
+    * footprint of 1.07 texels a pixel, takes the magnification filter), so a
+    * minified face takes the wrong one where GL's and dEQP's reference take
+    * the minification filter (texture.filtering.cube.{nearest_linear,
+    * linear_nearest}_*_npot; the pairs with equal filters can't see the
+    * difference).  The choice is the program's, then; see below.  (The
+    * direction, not (u, v): the projection's divide is what jumps at a face's
+    * border, and a footprint from it minifies the border rows of
+    * texture.size.cube.15x15 that GL magnifies.  Divergent flow has no
+    * derivatives: the words stay as they are.) */
+   nir_def *lod = NULL;
+
+   if (!tex->instr.block->divergent) {
+      /* (the maths in 32 bits: a mediump direction's would mix 16-bit
+       * constants into 32-bit instructions, as lower_dep_lod) */
+      nir_def *dir = nir_f2f32(b, nir_trim_vector(b, d, 3));
+      nir_def *ddx = nir_ddx_coarse(b, dir), *ddy = nir_ddy_coarse(b, dir);
+
+      lod = cube_lod(b, tex, dir, ddx, ddy);
+   }
 
    unsigned base = SGX_K_TEXSTATE + SGX_K_TEXSTATE_N * tex->texture_index;
    nir_def *words = nir_load_uniform(b, 4, 32, nir_imm_int(b, 0), .base = base,
@@ -666,11 +697,28 @@ lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
                        .range = 2, .dest_type = nir_type_int32);
    nir_def *t2 = nir_iadd(b, nir_channel(b, words, 2),
                           nir_imul(b, face, nir_channel(b, sl, 0)));
-   nir_def *state =
-      nir_vec4(b, nir_channel(b, words, 0), nir_channel(b, words, 1), t2,
-               nir_channel(b, words, 3));
+   nir_def *t0 = nir_channel(b, words, 0);
 
-   nir_src_rewrite(&tex->src[ci].src, nir_vec2(b, u, v));
+   if (lod) {
+      /* The filter the sample takes: T0's minification bit (b10) and
+       * magnification bit (b12) both set to the filter that is wanted, the
+       * TPU's own choice of which moot.  (An explicit LOD won't do it: with
+       * no chain the TPU clamps it at 0 and minifies, and a face of 15 texels
+       * over 128 pixels magnifies.) */
+      nir_def *mn = nir_iand_imm(b, t0, 0x400);
+      nir_def *mg = nir_iand_imm(b, t0, 0x1000);
+      nir_def *min_t0 = nir_ior(b, nir_iand_imm(b, t0, 0xffffefff),
+                                nir_ishl_imm(b, mn, 2));
+      nir_def *mag_t0 = nir_ior(b, nir_iand_imm(b, t0, 0xfffffbff),
+                                nir_ushr_imm(b, mg, 2));
+
+      t0 = nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.0f), lod), min_t0,
+                     mag_t0);
+   }
+   nir_def *state = nir_vec4(b, t0, nir_channel(b, words, 1), t2,
+                             nir_channel(b, words, 3));
+
+   nir_src_rewrite(&tex->src[ci].src, uv);
    tex->coord_components = 2;
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
    nir_tex_instr_add_src(tex, nir_tex_src_texture_handle, state);

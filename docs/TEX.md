@@ -617,12 +617,20 @@ the level-0 faces for that case (`res->cube0`; **hardware, open driver**).
 **NPOT faces** (**capture**). The DDK samples a 12×12, 15×15 or 20×20 cube
 as one linear face (T1 layout 3, a buffer of one face's bytes at the 8-texel
 pitch) and fails every NPOT cube test in dEQP-GLES2 (**hardware**); layout 2
-has no NPOT form that we know of.  The open driver therefore sampled each
+has no NPOT form that we know of.  The open driver therefore samples each
 face as a 2D texture of its own: the faces are already six linear 2D
 textures of that side at `face_stride`, so a fragment program computes the
 face and its (s, t) (GL ES 2.0 3.7.4) and moves T2 on by face × stride
-(`sgx_program.c lower_npot_cube`, `SGX_DEBUG=npotcube`; what it does not
-cover yet, with its repro, is in the PR body).
+(`sgx_program.c lower_npot_cube`, `SGX_DEBUG=npotcube`), and the whole of
+dEQP-GLES2's NPOT cube group passes on the tablet.  A linear face's T0 has
+no chain, so the sample's own LOD is not GL's — it lands at 0 or under and
+takes the magnification filter where GL minifies anything over a texel a
+pixel — and an explicit one doesn't reach the filter either (with no chain
+the TPU clamps it at 0 and minifies), so the program picks the filter
+itself: log2 of the footprint of the direction, and T0's minification and
+magnification bits both set to what it asks for.  Mipmapped NPOT cubes still
+stop the draw (the program's address is the base level's); that and the rest
+of what isn't covered is in the PR body.
 
 ## 9. What is proven on hardware, pixel for pixel
 
