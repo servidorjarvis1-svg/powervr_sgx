@@ -6,10 +6,9 @@
 /*
  * What the ISP's visibility counters hold (docs/GL3.md H5): with a microkernel
  * built UK_VIS=1, every render's completion copies EUR_CR_ISP_VISTEST_VISIBLE0..7
- * into the control block (words 0x37-0x3a, 0x3c-0x3f) and counts renders in
- * 0x35.  Each case is one render into a W x H colour + depth FBO, ended by
- * glFinish, and prints the eight counters and their sum next to the pixels it
- * should have:
+ * into the control block (words 0x0b..0x12) and counts renders in 0x03.  Each
+ * case is one render into a W x H colour + depth FBO, ended by glFinish, and
+ * prints the eight counters and their sum next to the pixels it should have:
  *  1. a clear alone (does the background object count?)
  *  2. a quad over the whole target
  *  3. a quad over its left half
@@ -113,7 +112,7 @@ start(void)
 static void
 report(const char *what, long expect)
 {
-   static const int words[8] = {0x37, 0x38, 0x39, 0x3a, 0x3c, 0x3d, 0x3e, 0x3f};
+   static const int words[8] = {0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12};
    unsigned w[64];
    unsigned long sum = 0;
 
@@ -122,7 +121,7 @@ report(const char *what, long expect)
       printf("%-40s cannot read %s\n", what, ctl);
       return;
    }
-   printf("%-40s renders +%u  vis", what, w[0x35] - before[0x35]);
+   printf("%-40s renders +%u  vis", what, w[0x03] - before[0x03]);
    for (int i = 0; i < 8; i++) {
       printf(" %u", w[words[i]]);
       sum += w[words[i]];

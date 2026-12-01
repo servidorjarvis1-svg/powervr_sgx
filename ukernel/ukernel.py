@@ -92,17 +92,87 @@ WAIT_LOG = os.environ.get("UK_WAITLOG") == "1"
 # words, which are separate build flags.) ~1 ms resolution; a free-running GPU counter would give sub-ms if one
 # proves readable.
 FRAMEPROF = os.environ.get("UK_FRAMEPROF") == "1"
+#
+# Debug variants: who owns which control-block word (the map, as built). Every
+# UK_* variant writes into the ta3dctl block, which debugfs dumps whole
+# (drm/powervr_sgx/pvrsgx_debugfs.c, "ctlblk"). One word per variant: the ISA gate
+# builds "every variant on" in a single image, and two features in the same word
+# silently overwrite each other's markers, so the measurement then describes the
+# neighbour instead of the feature. Keep this table true when adding a variant.
+#
+#   word(s)                                owner
+#   0x00, 0x01, 0x02                       microkernel: self, host control,
+#                                          kernel CCB control
+#   0x03                                   UK_VIS: renders counted (VIS_COUNT)
+#   0x04..0x07                             free
+#   0x08, 0x09, 0x0a                       the DDK's own scheduling/flags words
+#                                          (unused by the open microkernel)
+#   0x0b..0x12                             UK_VIS: the last render's
+#                                          VISIBLE0..7 (VIS_WORDS)
+#   0x13                                   the DDK's HWPerf app-hint
+#   0x14..0x1f, 0x21..0x27, 0x2e..0x34,    live state (SC_*, OOM_*, WAIT_*,
+#   0x36                                   PB_*, STAGE1_*, SLOT1_INIT, from
+#                                          ukernel/cores/sgx545.py), plus
+#                                          UK_OVERLAP's TD_ENTRY/TD_RD/TD_CTX/
+#                                          PENDING_3D (0x19/0x1c/0x20/0x26)
+#   0x28..0x2d                             free (the DDK's HWPerf/signature
+#                                          addresses; never written here)
+#   0x35                                   UK_TMRLOG/UK_WAITLOG/UK_CCBTRACE/
+#                                          UK_K2LOG/UK_PWRLOG/UK_SENTINEL: id
+#                                          or counter
+#   0x36 (also)                            UK_SENTINEL stamps the stage here
+#   0x37..0x3a                             UK_SENTINEL chain markers;
+#                                          UK_TMRLOG/UK_WAITLOG/UK_CCBTRACE/
+#                                          UK_K2LOG/UK_PWRLOG stamps;
+#                                          UK_FRAMEPROF TA/3D kick and end;
+#                                          UK_RTLOG 0x37/0x3a; UK_DPMLOG 0x3a
+#   0x3b                                   UK_FRAMEPROF tick counter;
+#                                          UK_TMRLOG/UK_WAITLOG/UK_CCBTRACE/
+#                                          UK_K2LOG/UK_PWRLOG/UK_DPMLOG counter
+#   0x3c                                   live: a cleanup was force-completed
+#                                          (0x0C1E); UK_DPMLOG scratch
+#   0x3d..0x3f                             UK_FRAMEPROF totals
+#
 # Visibility counters (occlusion queries, docs/GL3.md H5): UK_VIS=1 copies the ISP's eight
 # EUR_CR_ISP_VISTEST_VISIBLE0..7 counters (0x498-0x4b4; the 3D start clears them, D3_CONST's
-# 0x494 = 0xff) at every render's completion into control-block words 0x37-0x3a and 0x3c-0x3f
-# (VISIBLE0-3, 4-7: the last render's), and counts the renders in 0x35. Host-readable through
+# 0x494 = 0xff) at every render's completion into control-block words 0x0b..0x12
+# (VISIBLE0..7: the last render's), and counts the renders in 0x03. Host-readable through
 # debugfs ctlblk. A test of what the counters hold: off by default (byte-identical production
-# image); the words are FRAMEPROF's, WAIT_LOG's and CCB_TRACE's, so it builds alone.
+# image); the words are inside the block the pds1 DMAs (0xec bytes, words 0x00..0x3a) and no
+# other variant or live field uses them, so every variant can be on at once.
 VIS = os.environ.get("UK_VIS") == "1"
-VIS_WORDS = (0x37, 0x38, 0x39, 0x3a, 0x3c, 0x3d, 0x3e, 0x3f)
-VIS_COUNT = 0x35
+VIS_WORDS = (0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12)
+VIS_COUNT = 0x03
 CR_ISP_VISTEST_VISIBLE0 = 0x498
-assert not (VIS and (FRAMEPROF or WAIT_LOG or CCB_TRACE or TMR_LOG)), "UK_VIS shares their control-block words"
+# The words the microkernel itself and each other variant write: UK_VIS must share none.
+UK_WORDS = frozenset({
+    0x00, 0x01, 0x02,                                     # self, hostctl, CCB control
+    0x14, 0x15, 0x17, 0x18, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2e, 0x2f,
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x36, 0x3c,             # SC_*, PB_*, TAFLIGHT, cleanup marker
+    0x19, 0x20,                                           # UK_OVERLAP TD_ENTRY, TD_CTX
+})
+VARIANT_WORDS = {
+    "UK_SENTINEL": (0x35, 0x36, 0x37, 0x38, 0x39, 0x3a),
+    "UK_TMRLOG": (0x35, 0x37, 0x38, 0x39, 0x3a, 0x3b),
+    "UK_WAITLOG": (0x35, 0x37, 0x38, 0x39, 0x3a, 0x3b),
+    "UK_CCBTRACE": (0x35, 0x37, 0x38, 0x39, 0x3a, 0x3b),
+    "UK_K2LOG": (0x35, 0x37, 0x38, 0x39, 0x3a, 0x3b),
+    "UK_PWRLOG": (0x35, 0x37, 0x38, 0x39, 0x3a, 0x3b),
+    "UK_FRAMEPROF": (0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3d, 0x3e, 0x3f),
+    "UK_RTLOG": (0x37, 0x3a),
+    "UK_DPMLOG": (0x3a, 0x3b, 0x3c),
+}
+
+
+def _vis_disjoint():
+    taken = set(UK_WORDS)
+    for words in VARIANT_WORDS.values():
+        taken.update(words)
+    return not (set(VIS_WORDS) | {VIS_COUNT}) & taken
+
+
+assert _vis_disjoint(), "UK_VIS shares their control-block words"
 # Occlusion-query results (docs/GL3.md H5): the render details' word RD_VIS_RESULTS (byte 0x1c0,
 # in the structure's unused tail) holds 0 or the device address of 8 words the kernel set aside for
 # this render. At every completion, partial (OOM) ones too since each 3D start clears the counters,

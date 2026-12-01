@@ -128,6 +128,25 @@ it uses (word index = `saN`):
 | 0x2b | HWPerf circular-buffer address |
 | 0x2c, 0x2d | TA and 3D signature-register buffer addresses |
 
+The block is 0x100 bytes (words 0x00-0x3f); `pds1` DMAs the srvinit-declared
+0xec bytes (words 0x00-0x3a) back into `sa` before it enters the microkernel, so
+a word above 0x3a is beyond what srvinit restores after a hardware reset. The
+debug variants (`UK_*` environment variables in `ukernel/ukernel.py`) and the
+live state above share this one block, one word per owner; the table of who
+owns what lives in `ukernel/ukernel.py` and the build asserts that `UK_VIS`
+takes words no other variant and no live field uses:
+
+| word(s) | owner |
+|---|---|
+| 0x03 | `UK_VIS`: renders counted |
+| 0x0b..0x12 | `UK_VIS`: the last render's ISP `VISTEST_VISIBLE0..7` |
+| 0x35 | `UK_TMRLOG`/`UK_WAITLOG`/`UK_CCBTRACE`/`UK_K2LOG`/`UK_PWRLOG`: id or counter |
+| 0x36 | live: `SC_TAFLIGHT` (`UK_SENTINEL` also stamps it) |
+| 0x37..0x3a | `UK_SENTINEL` chain, the `*LOG` stamps, `UK_FRAMEPROF` phases, `UK_RTLOG`, `UK_DPMLOG` |
+| 0x3b | `UK_FRAMEPROF` tick and the `*LOG` counters |
+| 0x3c | live: cleanup force-completed (0x0C1E); `UK_DPMLOG` scratch |
+| 0x3d..0x3f | `UK_FRAMEPROF` totals |
+
 The host control block (word 0x01) is the `SGXMKIF_HOST_CTL` the kernel
 polls: `ui32InitStatus`, `ui32PowerStatus`, `ui32CleanupStatus`,
 `ui32InterruptFlags`/`ClearFlags`, lockup counters and the assert word
