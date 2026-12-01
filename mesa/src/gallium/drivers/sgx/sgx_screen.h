@@ -48,6 +48,7 @@
 #define SGX_DEBUG_BIGVARY            (1ull << 31)
 #define SGX_DEBUG_TBO                (1ull << 32)
 #define SGX_DEBUG_CBF                (1ull << 33)
+#define SGX_DEBUG_NPOT_CUBE          (1ull << 34)
 
 extern uint64_t sgx_drv_debug;
 bool sgx_vtf(void);

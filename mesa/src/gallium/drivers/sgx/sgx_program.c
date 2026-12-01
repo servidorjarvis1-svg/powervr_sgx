@@ -581,6 +581,90 @@ lower_tex_array(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/* A sample of a cube map whose side isn't a power of two (docs/TEX.md
+ * section 8: the DDK stores such a cube as one linear face and fails every
+ * dEQP-GLES2 NPOT cube test, so there is no cube form the TPU samples).  The
+ * faces are already six 2D textures of that side, one after another at the
+ * draw's face stride (sgx_tex_offset), and each is a valid linear 2D NPOT
+ * texture: the sample becomes a 2D one at the face's (u, v) (GL ES 2.0
+ * 3.7.4's table), with the state the 2D words of the face (sgx_draw.c
+ * fill_consts, SGX_K_TEXSTATE, word 8 the face stride) and T2, the address,
+ * moved on to the face.  No branch: the face is two comparisons and four
+ * selects, and the projection one reciprocal.  Only the sample that reads
+ * the base level: an NPOT face's levels are at chain offsets the sampler
+ * doesn't chain (sgx_tex_words_face says no mipmaps), so a LOD or bias one
+ * keeps the cube form (the payload that would need the level in the
+ * program's address is in the design).  Needs the native integers (the
+ * address arithmetic; the state from the texture_handle source, as
+ * lower_tex_array). */
+static bool
+lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const uint32_t units = *(const uint32_t *)data;
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || tex->is_array ||
+       tex->op != nir_texop_tex || nir_tex_instr_is_query(tex) || ci < 0 ||
+       tex->texture_index >= SGX_K_SIZE_UNITS ||
+       !(units >> tex->texture_index & 1) ||
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+       tex->src[ci].src.ssa->num_components < 3)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *d = tex->src[ci].src.ssa;
+   nir_def *dx = nir_channel(b, d, 0), *dy = nir_channel(b, d, 1),
+           *dz = nir_channel(b, d, 2);
+   nir_def *ax = nir_fabs(b, dx), *ay = nir_fabs(b, dy), *az = nir_fabs(b, dz);
+   /* the major axis (the face), and the direction's sign along each */
+   nir_def *ma = nir_fmax(b, ax, nir_fmax(b, ay, az));
+   nir_def *xmaj = nir_fge(b, ax, nir_fmax(b, ay, az));
+   nir_def *ymaj =
+      nir_iand(b, nir_inot(b, xmaj), nir_fge(b, ay, az));
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *xp = nir_fge(b, dx, zero), *yp = nir_fge(b, dy, zero),
+           *zp = nir_fge(b, dz, zero);
+   /* +X 0, -X 1, +Y 2, -Y 3, +Z 4, -Z 5 */
+   nir_def *face = nir_bcsel(
+      b, xmaj,
+      nir_bcsel(b, xp, nir_imm_int(b, 0), nir_imm_int(b, 1)),
+      nir_bcsel(b, ymaj,
+                nir_bcsel(b, yp, nir_imm_int(b, 2), nir_imm_int(b, 3)),
+                nir_bcsel(b, zp, nir_imm_int(b, 4), nir_imm_int(b, 5))));
+   /* the face-local (s, t) before the projection: (sc, tc) in the table --
+    * the X and Z faces take t from -y, the Y ones from +z (or -z) */
+   nir_def *sc = nir_bcsel(b, xmaj,
+                           nir_bcsel(b, xp, nir_fneg(b, dz), dz),
+                           nir_bcsel(b, ymaj, dx,
+                                     nir_bcsel(b, zp, dx, nir_fneg(b, dx))));
+   nir_def *tc =
+      nir_bcsel(b, xmaj, nir_fneg(b, dy),
+                nir_bcsel(b, ymaj, nir_bcsel(b, yp, dz, nir_fneg(b, dz)),
+                          nir_fneg(b, dy)));
+   nir_def *u =
+      nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, sc, ma), 1.0f), 0.5f);
+   nir_def *v =
+      nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, tc, ma), 1.0f), 0.5f);
+
+   unsigned base = SGX_K_TEXSTATE + SGX_K_TEXSTATE_N * tex->texture_index;
+   nir_def *words = nir_load_uniform(b, 4, 32, nir_imm_int(b, 0), .base = base,
+                                     .range = 4, .dest_type = nir_type_int32);
+   nir_def *sl =
+      nir_load_uniform(b, 2, 32, nir_imm_int(b, 0), .base = base + 8,
+                       .range = 2, .dest_type = nir_type_int32);
+   nir_def *t2 = nir_iadd(b, nir_channel(b, words, 2),
+                          nir_imul(b, face, nir_channel(b, sl, 0)));
+   nir_def *state =
+      nir_vec4(b, nir_channel(b, words, 0), nir_channel(b, words, 1), t2,
+               nir_channel(b, words, 3));
+
+   nir_src_rewrite(&tex->src[ci].src, nir_vec2(b, u, v));
+   tex->coord_components = 2;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   nir_tex_instr_add_src(tex, nir_tex_src_texture_handle, state);
+   return true;
+}
+
 /* Without SGX_DEBUG=tex3d a 3D texture is one texel (max_texture_3d_levels
  * = 1), kept as a 1x1 2D texture
  * (sgx_resource), which every (s, t, r) reads whatever the wrap and filter:
@@ -2204,7 +2288,8 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
                nir_shader *orig, const struct sgx_varyings *fs_vary,
                unsigned srgb, uint32_t srgb_filter, const uint16_t *swz,
                uint32_t not_bgra, const uint8_t *vtx_fmt, bool points,
-               uint32_t depth, const uint8_t *compare, uint32_t dep_mip)
+               uint32_t depth, const uint8_t *compare, uint32_t dep_mip,
+               uint32_t npot_cube)
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    nir_shader *nir = nir_shader_clone(NULL, orig);
@@ -2371,6 +2456,11 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
          nir_divergence_analysis(nir);
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_array,
                nir_metadata_control_flow, NULL);
+      /* after it: a cube map without a power-of-two side, one 2D sample a
+       * face (the array path's machinery: the state from the constants) */
+      if (!vertex && npot_cube)
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_npot_cube,
+                  nir_metadata_control_flow, &so->npot_cube);
    }
    /* (a vertex program's sizes from its own units, fill_consts) */
    NIR_PASS(_, nir, nir_shader_instructions_pass, lower_txs,
@@ -2943,7 +3033,7 @@ sgx_create_shader_state(struct pipe_context *pctx,
          so->rt_target = 1;
       so->dep_lod_units = dep_lod_units(nir);
       bool ok = compile_shader(ctx, so, nir, NULL, 0, 0, NULL, 0, NULL, false,
-                               0, NULL, 0);
+                               0, NULL, 0, 0);
 
       ctx->stats.compile_ns += os_time_get_nano() - t;
       /* More varyings than the ten sets of four hold (SGX_DEBUG=bigvary
@@ -3072,6 +3162,7 @@ struct tex_key {
    uint32_t wrap_rep, wrap_mir;
    uint8_t compare[PIPE_MAX_SAMPLERS];
    uint32_t dep_mip, lod_ctl;
+   uint32_t npot_cube;
    uint16_t buf_fmt[PIPE_MAX_SAMPLERS];
 };
 
@@ -3108,6 +3199,13 @@ tex_key_of(const nir_shader *nir, uint32_t dep_lod,
       /* a LOD bias or clamp: lower_lod_ctl's units */
       if (unit < SGX_K_LOD_UNITS && lod_ctl_unit(v, samplers[unit]))
          k->lod_ctl |= 1u << unit;
+      /* a cube map without a power-of-two side: sampled as a 2D texture a
+       * face (lower_npot_cube), the units with a driver constants block.
+       * SGX_DEBUG=npotcube: it changes how every such cube is read, so it
+       * goes on with its own switch (and stays in the variant's key) */
+      if ((sgx_drv_debug & SGX_DEBUG_NPOT_CUBE) && unit < SGX_K_SIZE_UNITS &&
+          sgx_tex_npot_cube(v->texture))
+         k->npot_cube |= 1u << unit;
       if (util_format_is_srgb(v->format)) {
          const struct pipe_sampler_state *ss = samplers[unit];
 
@@ -3209,7 +3307,7 @@ tex_key_of(const nir_shader *nir, uint32_t dep_lod,
    /* (depth alone, as before: a depth unit is not B, G, R, A either) */
    return k->srgb || k->srgb_filter || any_swz || k->not_bgra || k->r32x4 ||
           k->r32x2 || k->snorm || k->wrap_rep || k->wrap_mir || k->dep_mip ||
-          k->lod_ctl || any_buf;
+          k->lod_ctl || k->npot_cube || any_buf;
 }
 
 static bool
@@ -3222,7 +3320,7 @@ tex_key_is(const struct sgx_pipe_shader *v, const struct tex_key *k)
           v->wrap_mir == k->wrap_mir &&
           !memcmp(v->compare, k->compare, sizeof(k->compare)) &&
           !memcmp(v->swz, k->swz, sizeof(k->swz)) && v->dep_mip == k->dep_mip &&
-          v->lod_ctl == k->lod_ctl &&
+          v->lod_ctl == k->lod_ctl && v->npot_cube == k->npot_cube &&
           !memcmp(v->buf_fmt, k->buf_fmt, sizeof(k->buf_fmt));
 }
 
@@ -3242,6 +3340,7 @@ tex_key_set(struct sgx_pipe_shader *v, const struct tex_key *k)
    memcpy(v->compare, k->compare, sizeof(k->compare));
    v->dep_mip = k->dep_mip;
    v->lod_ctl = k->lod_ctl;
+   v->npot_cube = k->npot_cube;
    memcpy(v->buf_fmt, k->buf_fmt, sizeof(k->buf_fmt));
 }
 
@@ -3289,7 +3388,7 @@ vs_for(struct sgx_context *ctx, struct sgx_pipe_shader *vs,
    tex_key_set(*slot, &k);
    if (!compile_shader(ctx, *slot, vs->nir, fs ? fs->vary : NULL, k.srgb,
                        k.srgb_filter, k.swz, k.not_bgra, vtx_fmt, points,
-                       k.depth, k.compare, 0) ||
+                       k.depth, k.compare, 0, 0) ||
        !(*slot)->prog.code) {
       FREE((*slot)->vary);
       FREE(*slot);
@@ -3408,8 +3507,14 @@ fs_for(struct sgx_context *ctx, struct sgx_pipe_shader *fs, bool lines)
       SGX_DBG(DRAW,
               "fragment variant: units %#x take their LOD from derivatives (lower_dep_lod)\n",
               k.dep_mip);
+   if (k.npot_cube)
+      SGX_DBG(DRAW,
+              "fragment variant: units %#x sample a cube without a "
+              "power-of-two side as 2D faces (lower_npot_cube)\n",
+              k.npot_cube);
    if (!compile_shader(ctx, *slot, fs->nir, NULL, k.srgb, k.srgb_filter, k.swz,
-                       k.not_bgra, NULL, false, k.depth, k.compare, k.dep_mip) ||
+                       k.not_bgra, NULL, false, k.depth, k.compare, k.dep_mip,
+                       k.npot_cube) ||
        !(*slot)->code) {
       FREE((*slot)->vary);
       FREE(*slot);
