@@ -1265,9 +1265,11 @@ fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
 
             /* a cube without a power-of-two side: the words of one of its
              * faces read as a 2D texture of the side, the program moving the
-             * address on to the face (sgx_program.c lower_npot_cube) */
+             * address on to the face (sgx_program.c lower_npot_cube).  Only
+             * on the units that program lowers: a sample of it that kept the
+             * cube form (a LOD or gradients one) reads the cube's words */
             if ((sgx_drv_debug & SGX_DEBUG_NPOT_CUBE) &&
-                sgx_tex_npot_cube(t) && w < 4)
+                sgx_tex_npot_cube(t) && w < 4 && (so->npot_cube >> u & 1))
                sgx_tex_words_face(view, ss, tw);
             else
                sgx_tex_words(view, w < 4 ? ss : &fetch_sampler, tw);
