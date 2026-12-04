@@ -64,6 +64,14 @@ unsigned sgx_tex_row_pitch(const struct pipe_resource *prsc, unsigned w,
                            unsigned h);
 bool sgx_tex_level_select(const struct pipe_sampler_view *view,
                           const struct pipe_sampler_state *sampler);
+/* a mipmapped NPOT cube sampled one 2D face at a time: the levels are the
+ * same chain npot_levels picks for a 2D texture, plus a face stride */
+bool sgx_tex_cube_level_select(const struct pipe_sampler_view *view,
+                               const struct pipe_sampler_state *sampler);
+size_t sgx_tex_cube_face_stride(const struct pipe_sampler_view *view);
+uint32_t sgx_tex_cube_level_word(const struct pipe_sampler_view *view,
+                                 const struct pipe_sampler_state *sampler,
+                                 unsigned w);
 uint32_t sgx_tex_level_word(const struct pipe_sampler_view *view,
                             const struct pipe_sampler_state *sampler,
                             unsigned w);

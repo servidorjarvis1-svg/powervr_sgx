@@ -1292,9 +1292,15 @@ fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
          const struct pipe_sampler_state *ss =
             stage == MESA_SHADER_VERTEX ? ctx->vs_samplers[u] : ctx->samplers[u];
 
-         word = view && ss && sgx_tex_level_select(view, ss)
-                   ? sgx_tex_level_word(view, ss, w)
+         bool cube_level = view && ss && sgx_tex_cube_level_select(view, ss);
+
+         word = view && ss &&
+                      (sgx_tex_level_select(view, ss) || cube_level)
+                   ? cube_level ? sgx_tex_cube_level_word(view, ss, w)
+                                : sgx_tex_level_word(view, ss, w)
                    : 0;
+         if (w == SGX_K_NPOT_FACE && cube_level)
+            word = (uint32_t)sgx_tex_cube_face_stride(view);
          raw = true;
       }
       if (k->k >= SGX_K_LEVELS && k->k < SGX_K_LEVELS + SGX_K_SIZE_UNITS) {
@@ -2347,18 +2353,24 @@ sgx_draw_vbo_impl(struct pipe_context *pctx, const struct pipe_draw_info *info,
           * of 16 texels or more, or its mipmaps, locks the 3D (piglit cubemap
           * npot: a recovery a draw).  A fragment program that samples the
           * faces as 2D textures (sgx_program.c lower_npot_cube) reads level 0
-          * of each face, which has no cube layout: that draw goes on; a
-          * mipmapped one doesn't (the program's address is the base level's) */
+          * of each face, which has no cube layout: that draw goes on.  With
+          * mipmaps it also picks each level in the program (npot_levels) and
+          * adds the face stride to the level's address, so that draw goes on
+          * too; the old cube layout is the one that still has to be skipped. */
          bool cube_npot = view && view->texture->target == PIPE_TEXTURE_CUBE &&
                           !util_is_power_of_two_or_zero(view->texture->width0);
          bool cube_mips =
             cube_npot && samplers[unit] &&
             samplers[unit]->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
             view->u.tex.last_level > view->u.tex.first_level;
+         bool cube_by_program =
+            stage == 0 && fs && (fs->npot_cube >> unit & 1) &&
+            (!cube_mips || (fs->npot >> unit & 1));
 
-         if (cube_npot &&
+         if (cube_npot && !cube_by_program &&
              (cube_mips || (view->texture->width0 >= 16 &&
-                            !(stage == 0 && (fs->npot_cube >> unit & 1))))) {
+                            !(stage == 0 && fs &&
+                              (fs->npot_cube >> unit & 1))))) {
             if (!ctx->warned_cube)
                fprintf(
                   stderr,

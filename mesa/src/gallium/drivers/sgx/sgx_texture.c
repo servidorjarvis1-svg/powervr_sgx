@@ -1271,12 +1271,43 @@ sgx_tex_level_select(const struct pipe_sampler_view *view,
           sgx_screen(prsc->screen)->core->npot_mip_hangs;
 }
 
+/* A mipmapped cube whose side isn't a power of two is the npot_levels chain
+ * with a face stride: each face is a 2D NPOT texture of that side, so the
+ * program picks the level and moves the level's face-0 address on to the
+ * face (lower_npot_cube).  Only the faces-as-2D path (SGX_DEBUG=npotcube)
+ * can read it, and only a fragment program's: a vertex one has no such pass. */
+bool
+sgx_tex_cube_level_select(const struct pipe_sampler_view *view,
+                          const struct pipe_sampler_state *sampler)
+{
+   const struct pipe_resource *prsc = view->texture;
+   unsigned base = view->u.tex.first_level;
+
+   return (sgx_drv_debug & SGX_DEBUG_NPOT_CUBE) &&
+          view->target == PIPE_TEXTURE_CUBE && sgx_tex_npot_cube(prsc) &&
+          ((const struct sgx_resource *)prsc)->texture && sampler &&
+          sampler->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
+          view->u.tex.last_level > base &&
+          view->u.tex.last_level - base < SGX_K_NPOT_LEVELS &&
+          !util_format_is_depth_or_stencil(prsc->format) &&
+          !sgx_tex_word32(prsc->format) && !sgx_tex_flat_chain(prsc);
+}
+
+/* the distance between two faces of a cube's chain of levels */
+size_t
+sgx_tex_cube_face_stride(const struct pipe_sampler_view *view)
+{
+   const struct pipe_resource *prsc = view->texture;
+
+   return sgx_tex_offset(prsc, 0, 1) - sgx_tex_offset(prsc, 0, 0);
+}
+
 /* sgx_tex_level_select's constants: T0, T1 and T3 of the view's base level
  * sampled alone, its last level counted from the base, and the address of
  * each level from the base on (SGX_K_NPOT) */
-uint32_t
-sgx_tex_level_word(const struct pipe_sampler_view *view,
-                   const struct pipe_sampler_state *sampler, unsigned w)
+static uint32_t
+level_word(const struct pipe_sampler_view *view,
+           const struct pipe_sampler_state *sampler, unsigned w, bool face)
 {
    const struct pipe_resource *prsc = view->texture;
    const struct sgx_resource *res = (const struct sgx_resource *)prsc;
@@ -1296,8 +1327,27 @@ sgx_tex_level_word(const struct pipe_sampler_view *view,
 
    one.u.tex.last_level = base;
    alone.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
-   sgx_tex_words(&one, &alone, t);
+   /* a cube's level is read as a 2D face: LINEAR layout, clamped at the
+    * face's edges (the cube layout and its wrap bits are not the face's) */
+   if (face)
+      sgx_tex_words_face(&one, &alone, t);
+   else
+      sgx_tex_words(&one, &alone, t);
    return t[w == 2 ? 3 : w];
+}
+
+uint32_t
+sgx_tex_level_word(const struct pipe_sampler_view *view,
+                   const struct pipe_sampler_state *sampler, unsigned w)
+{
+   return level_word(view, sampler, w, false);
+}
+
+uint32_t
+sgx_tex_cube_level_word(const struct pipe_sampler_view *view,
+                        const struct pipe_sampler_state *sampler, unsigned w)
+{
+   return level_word(view, sampler, w, true);
 }
 
 void

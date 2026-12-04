@@ -99,10 +99,13 @@ static_assert(SGX_K_TEXSIZE + 2 * SGX_K_TEXSIZE_UNITS <= SGX_K_INSTANCE,
  * sgx_tex_level_select), raw words from SGX_K_NPOT + 16u: T0, T1 and T3 of
  * its base level sampled alone, the view's last level counted from its base,
  * then each level's address (T2), from the base on (sgx_program.c
- * npot_levels) */
+ * npot_levels).  A cube sampled a face at a time (sgx_tex_cube_level_select)
+ * uses the last word for the distance between two faces, so that a level's
+ * address is face * SGX_K_NPOT_FACE_word + the level's face-0 address. */
 #define SGX_K_NPOT        2384
 #define SGX_K_NPOT_N      16
-#define SGX_K_NPOT_LEVELS 12
+#define SGX_K_NPOT_LEVELS 11
+#define SGX_K_NPOT_FACE   15
 #define SGX_K_NPOT_UNITS  16
 
 static_assert(SGX_MAX_VS_CONST_DWORDS <= SGX_K_TEXSIZE,
@@ -123,8 +126,10 @@ static_assert(SGX_K_LOD + 3 * SGX_K_LOD_UNITS <= SGX_K_TBO,
 static_assert(SGX_K_TBO + SGX_K_SIZE_UNITS <= SGX_K_NPOT &&
                  SGX_K_NPOT + SGX_K_NPOT_N * SGX_K_NPOT_UNITS <=
                     SGX_MAX_CONST_K &&
-                 4 + SGX_K_NPOT_LEVELS <= SGX_K_NPOT_N,
-              "the NPOT levels after the buffer textures, under the limit");
+                 4 + SGX_K_NPOT_LEVELS <= SGX_K_NPOT_FACE &&
+                 SGX_K_NPOT_FACE + 1 == SGX_K_NPOT_N,
+              "the NPOT levels and the face stride after the buffer textures, "
+              "under the limit");
 
 /* a fragment program's dependent samples, and their texture state blocks
  * (the compiler's sgx_sample_info.state: one per way a unit is read, 4 SA

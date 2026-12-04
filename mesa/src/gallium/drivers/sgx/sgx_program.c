@@ -614,17 +614,23 @@ lower_tex_array(nir_builder *b, nir_tex_instr *tex, void *data)
  * lower_tex_array). */
 static nir_def *cube_lod(nir_builder *b, nir_tex_instr *tex, nir_def *coord,
                          nir_def *dx, nir_def *dy);
+static void npot_levels(nir_builder *b, nir_tex_instr *tex, nir_def *lod,
+                        bool quad_same, const struct sgx_pipe_shader *so,
+                        nir_def *face_off);
 
 static bool
 lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
 {
-   const uint32_t units = *(const uint32_t *)data;
+   const struct sgx_pipe_shader *so = data;
+   unsigned un = tex->texture_index;
+   bool mip = so->npot >> un & 1;
    int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
 
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || tex->is_array ||
-       tex->op != nir_texop_tex || nir_tex_instr_is_query(tex) || ci < 0 ||
+       (tex->op != nir_texop_tex && !(mip && tex->op == nir_texop_txl)) ||
+       nir_tex_instr_is_query(tex) || ci < 0 ||
        tex->texture_index >= SGX_K_SIZE_UNITS ||
-       !(units >> tex->texture_index & 1) ||
+       !(so->npot_cube >> un & 1) ||
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
        tex->src[ci].src.ssa->num_components < 3)
       return false;
@@ -680,7 +686,13 @@ lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
     * derivatives: the words stay as they are.) */
    nir_def *lod = NULL;
 
-   if (!tex->instr.block->divergent) {
+   if (mip) {
+      /* lower_lod_ctl picked the level's LOD (and clamped it) already: it
+       * left npot_levels to this pass, which knows the face. */
+      int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+
+      lod = li >= 0 ? tex->src[li].src.ssa : nir_imm_float(b, 0.0f);
+   } else if (!tex->instr.block->divergent) {
       /* (the maths in 32 bits: a mediump direction's would mix 16-bit
        * constants into 32-bit instructions, as lower_dep_lod) */
       nir_def *dir = nir_f2f32(b, nir_trim_vector(b, d, 3));
@@ -689,7 +701,24 @@ lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
       lod = cube_lod(b, tex, dir, ddx, ddy);
    }
 
-   unsigned base = SGX_K_TEXSTATE + SGX_K_TEXSTATE_N * tex->texture_index;
+   if (mip) {
+      /* the level's face-0 address from SGX_K_NPOT plus face * stride (the
+       * draw fills the stride in the block's last word); npot_levels then
+       * picks the level, one 2D NPOT texture per face */
+      nir_def *stride = nir_load_uniform(
+         b, 1, 32, nir_imm_int(b, 0),
+         .base = SGX_K_NPOT + SGX_K_NPOT_FACE + SGX_K_NPOT_N * un, .range = 1,
+         .dest_type = nir_type_int32);
+
+      nir_src_rewrite(&tex->src[ci].src, uv);
+      tex->coord_components = 2;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      npot_levels(b, tex, lod, !lod->divergent, so,
+                  nir_imul(b, face, stride));
+      return true;
+   }
+
+   unsigned base = SGX_K_TEXSTATE + SGX_K_TEXSTATE_N * un;
    nir_def *words = nir_load_uniform(b, 4, 32, nir_imm_int(b, 0), .base = base,
                                      .range = 4, .dest_type = nir_type_int32);
    nir_def *sl =
@@ -2214,7 +2243,8 @@ lod_ctl_unit(const struct pipe_sampler_view *v,
  * the level's size in T1 (a strided R32 one's pitch in T0, a volume's depth
  * in T3), and the level's address from the unit's table (SGX_K_NPOT) */
 static nir_def *
-npot_state(nir_builder *b, unsigned u, nir_def *l, bool strided, bool volume)
+npot_state(nir_builder *b, unsigned u, nir_def *l, bool strided, bool volume,
+           nir_def *face_off)
 {
    unsigned base = SGX_K_NPOT + SGX_K_NPOT_N * u;
    nir_def *k = nir_load_uniform(b, 3, 32, nir_imm_int(b, 0), .base = base,
@@ -2254,6 +2284,10 @@ npot_state(nir_builder *b, unsigned u, nir_def *l, bool strided, bool volume)
 
       t2 = t2 ? nir_bcsel(b, nir_ieq_imm(b, l, i), a, t2) : a;
    }
+   /* a cube's level address is per face: face * stride + the level's face-0
+    * address (the stride the draw fills in the last word of the block) */
+   if (face_off)
+      t2 = nir_iadd(b, t2, face_off);
    return nir_vec4(b, t0, t1, t2, t3);
 }
 
@@ -2295,14 +2329,14 @@ npot_sample(nir_builder *b, nir_tex_instr *tex, nir_def *st)
 /* the texel of levels l0 (and l1, weight f) at the sample's LOD */
 static nir_def *
 npot_texel(nir_builder *b, nir_tex_instr *tex, nir_def *l0, nir_def *l1,
-           nir_def *f, bool strided, bool volume)
+           nir_def *f, bool strided, bool volume, nir_def *face_off)
 {
    unsigned u = tex->texture_index;
-   nir_def *a = npot_sample(b, tex, npot_state(b, u, l0, strided, volume));
+   nir_def *a = npot_sample(b, tex, npot_state(b, u, l0, strided, volume, face_off));
 
    if (!l1)
       return a;
-   nir_def *c = npot_sample(b, tex, npot_state(b, u, l1, strided, volume));
+   nir_def *c = npot_sample(b, tex, npot_state(b, u, l1, strided, volume, face_off));
 
    return nir_flrp(b, a, c,
                    nir_f2fN(b, nir_replicate(b, f, a->num_components),
@@ -2327,7 +2361,7 @@ npot_texel(nir_builder *b, nir_tex_instr *tex, nir_def *l0, nir_def *l1,
  */
 static void
 npot_levels(nir_builder *b, nir_tex_instr *tex, nir_def *lod, bool quad_same,
-            const struct sgx_pipe_shader *so)
+            const struct sgx_pipe_shader *so, nir_def *face_off)
 {
    unsigned u = tex->texture_index;
    bool lin = so->npot_lin >> u & 1, strided = so->depth >> u & 1,
@@ -2344,7 +2378,7 @@ npot_levels(nir_builder *b, nir_tex_instr *tex, nir_def *lod, bool quad_same,
    if (quad_same || b->shader->info.stage != MESA_SHADER_FRAGMENT ||
        tex->instr.block->divergent) {
       nir_def_replace(&tex->def,
-                      npot_texel(b, tex, l0, l1, f, strided, volume));
+                      npot_texel(b, tex, l0, l1, f, strided, volume, face_off));
       return;
    }
    nir_def *lq[4], *res = NULL;
@@ -2354,9 +2388,9 @@ npot_levels(nir_builder *b, nir_tex_instr *tex, nir_def *lod, bool quad_same,
       nir_def *m0, *m1, *g;
 
       npot_pick(b, lq[q], top, lin, &m0, &m1, &g);
-      nir_def *a = npot_sample(b, tex, npot_state(b, u, m0, strided, volume));
+      nir_def *a = npot_sample(b, tex, npot_state(b, u, m0, strided, volume, face_off));
       nir_def *c =
-         m1 ? npot_sample(b, tex, npot_state(b, u, m1, strided, volume)) : NULL;
+         m1 ? npot_sample(b, tex, npot_state(b, u, m1, strided, volume, face_off)) : NULL;
       nir_def *mine = nir_ieq(b, m0, l0);
 
       if (c) {
@@ -2475,8 +2509,10 @@ lower_lod_ctl(nir_builder *b, nir_tex_instr *tex, void *data)
    }
    tex->op = nir_texop_txl;
    nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
-   if (so->npot >> tex->texture_index & 1)
-      npot_levels(b, tex, lod, quad_same, so);
+   if (so->npot >> tex->texture_index & 1 &&
+       !(tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
+         (so->npot_cube >> tex->texture_index & 1)))
+      npot_levels(b, tex, lod, quad_same, so, NULL);
    return true;
 }
 
@@ -2691,7 +2727,7 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
        * face (the array path's machinery: the state from the constants) */
       if (!vertex && npot_cube)
          NIR_PASS(_, nir, nir_shader_tex_pass, lower_npot_cube,
-                  nir_metadata_control_flow, &so->npot_cube);
+                  nir_metadata_control_flow, so);
    }
    /* (a vertex program's sizes from its own units, fill_consts) */
    NIR_PASS(_, nir, nir_shader_instructions_pass, lower_txs,
@@ -3432,7 +3468,9 @@ tex_key_of(const nir_shader *nir, uint32_t dep_lod, bool ints,
       /* levels the program picks (npot_levels, after lower_lod_ctl's LOD;
        * its state in temporaries needs the native integers) */
       if (ints && unit < SGX_K_NPOT_UNITS && unit < SGX_K_LOD_UNITS &&
-          sgx_tex_level_select(v, samplers[unit])) {
+          (sgx_tex_level_select(v, samplers[unit]) ||
+           (nir->info.stage == MESA_SHADER_FRAGMENT &&
+            sgx_tex_cube_level_select(v, samplers[unit])))) {
          k->lod_ctl |= 1u << unit;
          k->npot |= 1u << unit;
          if (samplers[unit]->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
