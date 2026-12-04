@@ -616,7 +616,85 @@ static nir_def *cube_lod(nir_builder *b, nir_tex_instr *tex, nir_def *coord,
                          nir_def *dx, nir_def *dy);
 static void npot_levels(nir_builder *b, nir_tex_instr *tex, nir_def *lod,
                         bool quad_same, const struct sgx_pipe_shader *so,
-                        nir_def *face_off);
+                        nir_def *face_off, nir_def *dir, nir_def *face,
+                        nir_def *stride, bool face_div);
+static void quad_faces(nir_builder *b, nir_def *dir, nir_def *fq[4]);
+static void quad_faces_value(nir_builder *b, nir_def *face, nir_def *fq[4]);
+static nir_def *cube_base_state(nir_builder *b, nir_def *words,
+                                nir_def *face_off, bool nearest);
+static nir_def *npot_cube_base_sample(nir_builder *b, nir_tex_instr *tex,
+                                      nir_def *uv, nir_def *words,
+                                      nir_def *face, nir_def *fq[4],
+                                      bool face_div, nir_def *stride,
+                                      bool nearest);
+
+/* A direction's cube face as GL picks it: the face's outward axis n and the
+ * axes u, v its s and t run along (s = (d.u / d.n + 1) / 2).  Factored out of
+ * #193's lower_srgb_filter (the only piece of that PR needed here); that pass
+ * uses the same axes to turn a LINEAR tap back into a direction so a tap past
+ * a face's edge lands on the neighbour. */
+static void
+cube_axes(nir_builder *b, nir_def *d, nir_def **n, nir_def **u, nir_def **v)
+{
+   nir_def *x = nir_channel(b, d, 0), *y = nir_channel(b, d, 1),
+           *z = nir_channel(b, d, 2);
+   nir_def *ax = nir_fabs(b, x), *ay = nir_fabs(b, y), *az = nir_fabs(b, z);
+   nir_def *xm = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+   nir_def *ym = nir_fge(b, ay, az);
+   nir_def *one = nir_imm_float(b, 1.0f), *zero = nir_imm_float(b, 0.0f),
+           *neg = nir_imm_float(b, -1.0f);
+   nir_def *sx = nir_bcsel(b, nir_fge_imm(b, x, 0.0), one, neg),
+           *sy = nir_bcsel(b, nir_fge_imm(b, y, 0.0), one, neg),
+           *sz = nir_bcsel(b, nir_fge_imm(b, z, 0.0), one, neg);
+   nir_def *xm3 = nir_replicate(b, xm, 3), *ym3 = nir_replicate(b, ym, 3);
+   nir_def *down = nir_vec3(b, zero, neg, zero);
+
+   /* +-X: s along -+z, t along -y; +-Y: s along x, t along +-z; +-Z: s along
+    * +-x, t along -y */
+   *n = nir_bcsel(b, xm3, nir_vec3(b, sx, zero, zero),
+                  nir_bcsel(b, ym3, nir_vec3(b, zero, sy, zero),
+                            nir_vec3(b, zero, zero, sz)));
+   *u = nir_bcsel(b, xm3, nir_vec3(b, zero, zero, nir_fneg(b, sx)),
+                  nir_bcsel(b, ym3, nir_vec3(b, one, zero, zero),
+                            nir_vec3(b, sz, zero, zero)));
+   *v = nir_bcsel(b, xm3, down,
+                  nir_bcsel(b, ym3, nir_vec3(b, zero, zero, sy), down));
+}
+
+/* The face index and its (s, t) from the axes above: +X 0, -X 1, +Y 2, -Y 3,
+ * +Z 4, -Z 5.  Used both by the face path and by a seamless LINEAR tap whose
+ * direction has crossed into the face beside it. */
+static void
+cube_face_uv(nir_builder *b, nir_def *d, nir_def **face, nir_def **st)
+{
+   nir_def *n, *u, *v;
+
+   cube_axes(b, d, &n, &u, &v);
+   *face = nir_bcsel(
+      b, nir_flt(b, nir_imm_float(b, 0.0f), nir_channel(b, n, 0)),
+      nir_imm_int(b, 0),
+      nir_bcsel(b, nir_flt(b, nir_channel(b, n, 0), nir_imm_float(b, 0.0f)),
+                nir_imm_int(b, 1),
+                nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.0f),
+                                      nir_channel(b, n, 1)),
+                          nir_imm_int(b, 2),
+                          nir_bcsel(b, nir_flt(b, nir_channel(b, n, 1),
+                                                nir_imm_float(b, 0.0f)),
+                                    nir_imm_int(b, 3),
+                                    nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.0f),
+                                                          nir_channel(b, n, 2)),
+                                              nir_imm_int(b, 4),
+                                              nir_imm_int(b, 5))))));
+   nir_def *ma = nir_frcp(b, nir_fdot(b, d, n));
+
+   *st = nir_fadd_imm(
+      b,
+      nir_fmul_imm(b,
+                   nir_vec2(b, nir_fmul(b, nir_fdot(b, d, u), ma),
+                            nir_fmul(b, nir_fdot(b, d, v), ma)),
+                   0.5f),
+      0.5f);
+}
 
 static bool
 lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
@@ -637,39 +715,11 @@ lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
 
    b->cursor = nir_before_instr(&tex->instr);
    nir_def *d = tex->src[ci].src.ssa;
-   nir_def *dx = nir_channel(b, d, 0), *dy = nir_channel(b, d, 1),
-           *dz = nir_channel(b, d, 2);
-   nir_def *ax = nir_fabs(b, dx), *ay = nir_fabs(b, dy), *az = nir_fabs(b, dz);
-   /* the major axis (the face), and the direction's sign along each */
-   nir_def *ma = nir_fmax(b, ax, nir_fmax(b, ay, az));
-   nir_def *xmaj = nir_fge(b, ax, nir_fmax(b, ay, az));
-   nir_def *ymaj =
-      nir_iand(b, nir_inot(b, xmaj), nir_fge(b, ay, az));
-   nir_def *zero = nir_imm_float(b, 0.0f);
-   nir_def *xp = nir_fge(b, dx, zero), *yp = nir_fge(b, dy, zero),
-           *zp = nir_fge(b, dz, zero);
-   /* +X 0, -X 1, +Y 2, -Y 3, +Z 4, -Z 5 */
-   nir_def *face = nir_bcsel(
-      b, xmaj,
-      nir_bcsel(b, xp, nir_imm_int(b, 0), nir_imm_int(b, 1)),
-      nir_bcsel(b, ymaj,
-                nir_bcsel(b, yp, nir_imm_int(b, 2), nir_imm_int(b, 3)),
-                nir_bcsel(b, zp, nir_imm_int(b, 4), nir_imm_int(b, 5))));
-   /* the face-local (s, t) before the projection: (sc, tc) in the table --
-    * the X and Z faces take t from -y, the Y ones from +z (or -z) */
-   nir_def *sc = nir_bcsel(b, xmaj,
-                           nir_bcsel(b, xp, nir_fneg(b, dz), dz),
-                           nir_bcsel(b, ymaj, dx,
-                                     nir_bcsel(b, zp, dx, nir_fneg(b, dx))));
-   nir_def *tc =
-      nir_bcsel(b, xmaj, nir_fneg(b, dy),
-                nir_bcsel(b, ymaj, nir_bcsel(b, yp, dz, nir_fneg(b, dz)),
-                          nir_fneg(b, dy)));
-   nir_def *u =
-      nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, sc, ma), 1.0f), 0.5f);
-   nir_def *v =
-      nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, tc, ma), 1.0f), 0.5f);
-   nir_def *uv = nir_vec2(b, u, v);
+   nir_def *dir = nir_f2f32(b, nir_trim_vector(b, d, 3));
+   nir_def *face, *st;
+
+   cube_face_uv(b, dir, &face, &st);
+   nir_def *uv = nir_f2fN(b, st, d->bit_size);
    /* log2 of the footprint, from the direction's own coarse derivatives
     * (cube_lod, as lower_dep_lod computes it for a cube sample): GL takes the
     * minification filter when it is over 0 and the magnification one
@@ -695,7 +745,6 @@ lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
    } else if (!tex->instr.block->divergent) {
       /* (the maths in 32 bits: a mediump direction's would mix 16-bit
        * constants into 32-bit instructions, as lower_dep_lod) */
-      nir_def *dir = nir_f2f32(b, nir_trim_vector(b, d, 3));
       nir_def *ddx = nir_ddx_coarse(b, dir), *ddy = nir_ddy_coarse(b, dir);
 
       lod = cube_lod(b, tex, dir, ddx, ddy);
@@ -714,7 +763,9 @@ lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
       tex->coord_components = 2;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       npot_levels(b, tex, lod, !lod->divergent, so,
-                  nir_imul(b, face, stride));
+                  nir_imul(b, face, stride),
+                  dir, face, stride,
+                  d->divergent && !tex->instr.block->divergent);
       return true;
    }
 
@@ -743,6 +794,26 @@ lower_npot_cube(nir_builder *b, nir_tex_instr *tex, void *data)
 
       t0 = nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.0f), lod), min_t0,
                      mag_t0);
+   }
+   bool face_div = d->divergent && !tex->instr.block->divergent;
+
+   if (face_div) {
+      /* the state a sample reads comes from the quad's leader: give each
+       * pixel its own face's sample, as lower_tex_array does for the layer */
+      nir_def *sl = nir_load_uniform(b, 1, 32, nir_imm_int(b, 0),
+                                     .base = base + 8, .range = 1,
+                                     .dest_type = nir_type_int32);
+      nir_def *fq[4];
+
+      quad_faces(b, dir, fq);
+      nir_def_replace(
+         &tex->def,
+         npot_cube_base_sample(
+            b, tex, uv,
+            nir_vec4(b, t0, nir_channel(b, words, 1),
+                     nir_channel(b, words, 2), nir_channel(b, words, 3)),
+            face, fq, true, sl, false));
+      return true;
    }
    nir_def *state = nir_vec4(b, t0, nir_channel(b, words, 1), t2,
                              nir_channel(b, words, 3));
@@ -2244,7 +2315,7 @@ lod_ctl_unit(const struct pipe_sampler_view *v,
  * in T3), and the level's address from the unit's table (SGX_K_NPOT) */
 static nir_def *
 npot_state(nir_builder *b, unsigned u, nir_def *l, bool strided, bool volume,
-           nir_def *face_off)
+           nir_def *face_off, bool nearest)
 {
    unsigned base = SGX_K_NPOT + SGX_K_NPOT_N * u;
    nir_def *k = nir_load_uniform(b, 3, 32, nir_imm_int(b, 0), .base = base,
@@ -2261,6 +2332,10 @@ npot_state(nir_builder *b, unsigned u, nir_def *l, bool strided, bool volume,
       nir_ior(b, nir_ishl_imm(b, nir_iadd_imm(b, w, -1), 12),
               nir_iadd_imm(b, h, -1)));
 
+   if (nearest)
+      /* a seamless LINEAR tap reads one texel: the four taps are mixed in the
+       * shader, so neither of T0's filter bits may filter inside a level */
+      t0 = nir_iand_imm(b, t0, ~(0x400u | 0x1000u));
    if (strided) {
       /* rows of a multiple of 32 words (depth_pitch): the pitch - 1 in
        * b9-11 and b17-26 */
@@ -2326,17 +2401,193 @@ npot_sample(nir_builder *b, nir_tex_instr *tex, nir_def *st)
    return &t->def;
 }
 
+/* a copy of txl sample tex, reading state st at coordinate uv */
+static nir_def *
+npot_sample_at(nir_builder *b, nir_tex_instr *tex, nir_def *uv, nir_def *st)
+{
+   nir_tex_instr *t = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+
+   nir_builder_instr_insert(b, &t->instr);
+   nir_src_rewrite(&t->src[ci].src, uv);
+   nir_tex_instr_add_src(t, nir_tex_src_texture_handle, st);
+   return &t->def;
+}
+
+/* one cube sample whose face may change inside a quad: the TPU takes a
+ * sample's state from the quad's leader, so the four faces are made known to
+ * all four pixels (quad_values, as lower_tex_array's layer) and each keeps
+ * the sample of its own face */
+static nir_def *
+npot_cube_sample_faces(nir_builder *b, nir_tex_instr *tex, nir_def *uv,
+                       nir_def *l, nir_def *face, nir_def *fq[4],
+                       bool face_div, nir_def *stride, bool strided,
+                       bool nearest)
+{
+   unsigned u = tex->texture_index;
+
+   if (!face_div || !fq)
+      return npot_sample_at(b, tex, uv,
+                            npot_state(b, u, l, strided, false,
+                                       nir_imul(b, face, stride), nearest));
+   nir_def *res = NULL;
+
+   for (unsigned q = 0; q < 4; q++) {
+      nir_def *a = npot_sample_at(
+         b, tex, uv,
+         npot_state(b, u, l, strided, false, nir_imul(b, fq[q], stride),
+                    nearest));
+
+      res = res ? nir_bcsel(b, nir_ieq(b, face, fq[q]), a, res) : a;
+   }
+   return res;
+}
+
+/* the old face-value reconstruction, used by the seamless taps: a tap that
+ * lands on the neighbour face has an index far from the centre's, and the
+ * direction-based quad values of the centre don't describe it */
+static void
+quad_faces_value(nir_builder *b, nir_def *face, nir_def *fq[4])
+{
+   nir_def *f[4];
+
+   quad_values(b, nir_i2f32(b, face), f);
+   for (unsigned q = 0; q < 4; q++)
+      fq[q] = nir_f2i32(b, f[q]);
+}
+
+/* the four faces of a quad from an integer face per pixel */
+static void
+quad_faces(nir_builder *b, nir_def *dir, nir_def *fq[4])
+{
+   nir_def *x[4], *y[4], *z[4];
+
+   /* the face index isn't affine across a quad (two neighbours can be 5 and
+    * 0), but the direction is: rebuild the four directions and pick each
+    * pixel's face from its own, as lower_tex_array does for the layer */
+   quad_values(b, nir_channel(b, dir, 0), x);
+   quad_values(b, nir_channel(b, dir, 1), y);
+   quad_values(b, nir_channel(b, dir, 2), z);
+   for (unsigned q = 0; q < 4; q++) {
+      nir_def *st;
+
+      cube_face_uv(b, nir_vec3(b, x[q], y[q], z[q]), &fq[q], &st);
+   }
+}
+
+/* a face's state from the unit's TEXSTATE words (the base-level path) */
+static nir_def *
+cube_base_state(nir_builder *b, nir_def *words, nir_def *face_off,
+                bool nearest)
+{
+   nir_def *t0 = nir_channel(b, words, 0);
+
+   if (nearest)
+      t0 = nir_iand_imm(b, t0, ~(0x400u | 0x1000u));
+   return nir_vec4(b, t0, nir_channel(b, words, 1),
+                   nir_iadd(b, nir_channel(b, words, 2), face_off),
+                   nir_channel(b, words, 3));
+}
+
+static nir_def *
+npot_cube_base_sample(nir_builder *b, nir_tex_instr *tex, nir_def *uv,
+                      nir_def *words, nir_def *face, nir_def *fq[4],
+                      bool face_div, nir_def *stride, bool nearest)
+{
+   if (!face_div || !fq)
+      return npot_sample_at(b, tex, uv,
+                            cube_base_state(b, words,
+                                            nir_imul(b, face, stride),
+                                            nearest));
+   nir_def *res = NULL;
+
+   for (unsigned q = 0; q < 4; q++) {
+      nir_def *a = npot_sample_at(b, tex, uv,
+                                  cube_base_state(b, words,
+                                                  nir_imul(b, fq[q], stride),
+                                                  nearest));
+
+      res = res ? nir_bcsel(b, nir_ieq(b, face, fq[q]), a, res) : a;
+   }
+   return res;
+}
+
+/* A seamless LINEAR filter of one NPOT cube face, in the shader: four NEAREST
+ * taps at the texel centres around the sample, as #193's lower_srgb_filter
+ * does for its planar cubes.  A tap is sent back through the face's axes
+ * (`cube_axes`, factored out of that pass): n + (2s - 1)u + (2t - 1)v, so a
+ * tap past a face's edge is sampled from the face beside it instead of being
+ * clamped.  The tap's own face selects its address and its (s, t). */
+static nir_def *
+npot_cube_seamless_level(nir_builder *b, nir_tex_instr *tex, nir_def *l,
+                         nir_def *dir, nir_def *stride, bool strided,
+                         bool face_div)
+{
+   unsigned u = tex->texture_index;
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   unsigned bits = tex->src[ci].src.ssa->bit_size;
+   nir_def *n, *au, *av, *st;
+
+   cube_axes(b, dir, &n, &au, &av);
+   nir_def *ma = nir_frcp(b, nir_fdot(b, dir, n));
+
+   st = nir_fadd_imm(
+      b,
+      nir_fmul_imm(b,
+                   nir_vec2(b, nir_fmul(b, nir_fdot(b, dir, au), ma),
+                            nir_fmul(b, nir_fdot(b, dir, av), ma)),
+                   0.5f),
+      0.5f);
+   nir_def *sz = nir_load_uniform(b, 2, 32, nir_imm_int(b, 0),
+                                  .base = SGX_K_SIZE + 3 * u, .range = 2,
+                                  .dest_type = nir_type_int32);
+   nir_def *w = nir_imax(b, nir_ushr(b, nir_channel(b, sz, 0), l),
+                         nir_imm_int(b, 1));
+   nir_def *h = nir_imax(b, nir_ushr(b, nir_channel(b, sz, 1), l),
+                         nir_imm_int(b, 1));
+   nir_def *wh = nir_vec2(b, nir_i2f32(b, w), nir_i2f32(b, h));
+   nir_def *texel = nir_fadd_imm(b, nir_fmul(b, st, wh), -0.5f);
+   nir_def *i0 = nir_ffloor(b, texel), *f = nir_fsub(b, texel, i0);
+   nir_def *t[4];
+
+   for (unsigned k = 0; k < 4; k++) {
+      nir_def *c = nir_fadd(b, i0, nir_imm_vec2(b, (k & 1) + 0.5f,
+                                                   (k >> 1) + 0.5f));
+      nir_def *s = nir_fdiv(b, c, wh);
+      nir_def *e = nir_fadd_imm(b, nir_fmul_imm(b, s, 2.0f), -1.0f);
+      nir_def *d = nir_fadd(
+         b, n, nir_fadd(b, nir_fmul(b, au, nir_channel(b, e, 0)),
+                           nir_fmul(b, av, nir_channel(b, e, 1))));
+      nir_def *fk, *sk;
+
+      cube_face_uv(b, d, &fk, &sk);
+      nir_def *fq[4] = {NULL};
+
+      if (face_div)
+         quad_faces_value(b, fk, fq);
+      t[k] = npot_cube_sample_faces(
+         b, tex, nir_f2fN(b, sk, bits), l, fk, fq, face_div, stride, strided,
+         true);
+   }
+   unsigned ncomp = tex->def.num_components;
+   nir_def *fx = nir_replicate(b, nir_channel(b, f, 0), ncomp);
+   nir_def *fy = nir_replicate(b, nir_channel(b, f, 1), ncomp);
+
+   return nir_flrp(b, nir_flrp(b, t[0], t[1], fx),
+                   nir_flrp(b, t[2], t[3], fx), fy);
+}
+
 /* the texel of levels l0 (and l1, weight f) at the sample's LOD */
 static nir_def *
 npot_texel(nir_builder *b, nir_tex_instr *tex, nir_def *l0, nir_def *l1,
            nir_def *f, bool strided, bool volume, nir_def *face_off)
 {
    unsigned u = tex->texture_index;
-   nir_def *a = npot_sample(b, tex, npot_state(b, u, l0, strided, volume, face_off));
+   nir_def *a = npot_sample(b, tex, npot_state(b, u, l0, strided, volume, face_off, false));
 
    if (!l1)
       return a;
-   nir_def *c = npot_sample(b, tex, npot_state(b, u, l1, strided, volume, face_off));
+   nir_def *c = npot_sample(b, tex, npot_state(b, u, l1, strided, volume, face_off, false));
 
    return nir_flrp(b, a, c,
                    nir_f2fN(b, nir_replicate(b, f, a->num_components),
@@ -2361,7 +2612,8 @@ npot_texel(nir_builder *b, nir_tex_instr *tex, nir_def *l0, nir_def *l1,
  */
 static void
 npot_levels(nir_builder *b, nir_tex_instr *tex, nir_def *lod, bool quad_same,
-            const struct sgx_pipe_shader *so, nir_def *face_off)
+            const struct sgx_pipe_shader *so, nir_def *face_off,
+            nir_def *dir, nir_def *face, nir_def *stride, bool face_div)
 {
    unsigned u = tex->texture_index;
    bool lin = so->npot_lin >> u & 1, strided = so->depth >> u & 1,
@@ -2375,33 +2627,93 @@ npot_levels(nir_builder *b, nir_tex_instr *tex, nir_def *lod, bool quad_same,
    /* (an integer texture has no linear mip filter: it isn't complete) */
    lin &= float_texel;
    npot_pick(b, lod, top, lin, &l0, &l1, &f);
-   if (quad_same || b->shader->info.stage != MESA_SHADER_FRAGMENT ||
-       tex->instr.block->divergent) {
-      nir_def_replace(&tex->def,
-                      npot_texel(b, tex, l0, l1, f, strided, volume, face_off));
+   if (dir && (so->npot_cube_seamless >> u & 1)) {
+      /* seamless LINEAR: four NEAREST taps whose directions can cross into
+       * the neighbouring face, then the two mip levels blended as #195 does */
+      nir_def *a = npot_cube_seamless_level(b, tex, l0, dir, stride, strided,
+                                            face_div);
+
+      if (l1) {
+         nir_def *c = npot_cube_seamless_level(b, tex, l1, dir, stride,
+                                               strided, face_div);
+
+         a = nir_flrp(b, a, c,
+                      nir_f2fN(b, nir_replicate(b, f, a->num_components),
+                               a->bit_size));
+      }
+      nir_def_replace(&tex->def, a);
       return;
    }
-   nir_def *lq[4], *res = NULL;
+   if (quad_same || b->shader->info.stage != MESA_SHADER_FRAGMENT ||
+       tex->instr.block->divergent) {
+      nir_def *r;
+
+      if (!face) {
+         r = npot_texel(b, tex, l0, l1, f, strided, volume, face_off);
+      } else {
+         int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+         nir_def *fq[4] = {NULL};
+
+         if (face_div)
+            quad_faces(b, dir, fq);
+         r = npot_cube_sample_faces(b, tex, tex->src[ci].src.ssa, l0, face,
+                                    fq, face_div, stride, strided, false);
+         if (l1) {
+            nir_def *c = npot_cube_sample_faces(
+               b, tex, tex->src[ci].src.ssa, l1, face, fq, face_div, stride,
+               strided, false);
+
+            r = nir_flrp(b, r, c,
+                         nir_f2fN(b, nir_replicate(b, f, r->num_components),
+                                  r->bit_size));
+         }
+      }
+      nir_def_replace(&tex->def, r);
+      return;
+   }
+   nir_def *lq[4], *res = NULL, *fq[4] = {NULL};
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
 
    quad_values(b, lod, lq);
-   for (unsigned q = 0; q < 4; q++) {
-      nir_def *m0, *m1, *g;
+   if (face_div)
+      quad_faces(b, dir, fq);
+   for (unsigned qf = 0; qf < (face_div ? 4u : 1u); qf++) {
+      nir_def *fv = face_div ? fq[qf] : face;
 
-      npot_pick(b, lq[q], top, lin, &m0, &m1, &g);
-      nir_def *a = npot_sample(b, tex, npot_state(b, u, m0, strided, volume, face_off));
-      nir_def *c =
-         m1 ? npot_sample(b, tex, npot_state(b, u, m1, strided, volume, face_off)) : NULL;
-      nir_def *mine = nir_ieq(b, m0, l0);
+      for (unsigned ql = 0; ql < 4; ql++) {
+         nir_def *m0, *m1, *g;
 
-      if (c) {
-         /* (l1 is l0 + 1 or the top: a quad's levels a's or c's) */
-         nir_def *v = nir_flrp(
-            b, a, c, nir_f2fN(b, nir_replicate(b, f, a->num_components), a->bit_size));
+         npot_pick(b, lq[ql], top, lin, &m0, &m1, &g);
+         nir_def *a, *c = NULL;
 
-         mine = nir_iand(b, mine, nir_ieq(b, m1, l1));
-         a = v;
+         if (face) {
+            a = npot_cube_sample_faces(b, tex, tex->src[ci].src.ssa, m0,
+                                       fv, face_div ? fq : NULL, face_div,
+                                       stride, strided, false);
+            if (m1)
+               c = npot_cube_sample_faces(b, tex, tex->src[ci].src.ssa, m1,
+                                          fv, face_div ? fq : NULL, face_div,
+                                          stride, strided, false);
+         } else {
+            a = npot_sample(b, tex, npot_state(b, u, m0, strided, volume,
+                                               face_off, false));
+            if (m1)
+               c = npot_sample(b, tex, npot_state(b, u, m1, strided, volume,
+                                                  face_off, false));
+         }
+         nir_def *mine = nir_ieq(b, m0, l0);
+
+         if (face_div)
+            mine = nir_iand(b, mine, nir_ieq(b, fq[qf], face));
+         if (c) {
+            nir_def *v = nir_flrp(
+               b, a, c, nir_f2fN(b, nir_replicate(b, f, a->num_components), a->bit_size));
+
+            mine = nir_iand(b, mine, nir_ieq(b, m1, l1));
+            a = v;
+         }
+         res = res ? nir_bcsel(b, mine, a, res) : a;
       }
-      res = res ? nir_bcsel(b, mine, a, res) : a;
    }
    nir_def_replace(&tex->def, res);
 }
@@ -2512,7 +2824,7 @@ lower_lod_ctl(nir_builder *b, nir_tex_instr *tex, void *data)
    if (so->npot >> tex->texture_index & 1 &&
        !(tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
          (so->npot_cube >> tex->texture_index & 1)))
-      npot_levels(b, tex, lod, quad_same, so, NULL);
+      npot_levels(b, tex, lod, quad_same, so, NULL, NULL, NULL, NULL, false);
    return true;
 }
 
@@ -3428,7 +3740,7 @@ struct tex_key {
    uint32_t snorm;
    uint32_t wrap_rep, wrap_mir;
    uint8_t compare[PIPE_MAX_SAMPLERS];
-   uint32_t dep_mip, lod_ctl, npot, npot_lin, npot_cube;
+   uint32_t dep_mip, lod_ctl, npot, npot_lin, npot_cube, npot_cube_seamless;
    uint16_t buf_fmt[PIPE_MAX_SAMPLERS];
 };
 
@@ -3483,6 +3795,11 @@ tex_key_of(const nir_shader *nir, uint32_t dep_lod, bool ints,
       if ((sgx_drv_debug & SGX_DEBUG_NPOT_CUBE) && unit < SGX_K_SIZE_UNITS &&
           sgx_tex_npot_cube(v->texture))
          k->npot_cube |= 1u << unit;
+      if ((k->npot_cube >> unit & 1) && nir->info.stage == MESA_SHADER_FRAGMENT &&
+          samplers[unit] && samplers[unit]->seamless_cube_map &&
+          (samplers[unit]->min_img_filter == PIPE_TEX_FILTER_LINEAR ||
+           samplers[unit]->mag_img_filter == PIPE_TEX_FILTER_LINEAR))
+         k->npot_cube_seamless |= 1u << unit;
       if (util_format_is_srgb(v->format)) {
          const struct pipe_sampler_state *ss = samplers[unit];
 
@@ -3599,6 +3916,7 @@ tex_key_is(const struct sgx_pipe_shader *v, const struct tex_key *k)
           !memcmp(v->swz, k->swz, sizeof(k->swz)) && v->dep_mip == k->dep_mip &&
           v->lod_ctl == k->lod_ctl && v->npot == k->npot &&
           v->npot_lin == k->npot_lin && v->npot_cube == k->npot_cube &&
+          v->npot_cube_seamless == k->npot_cube_seamless &&
           !memcmp(v->buf_fmt, k->buf_fmt, sizeof(k->buf_fmt));
 }
 
@@ -3621,6 +3939,7 @@ tex_key_set(struct sgx_pipe_shader *v, const struct tex_key *k)
    v->npot = k->npot;
    v->npot_lin = k->npot_lin;
    v->npot_cube = k->npot_cube;
+   v->npot_cube_seamless = k->npot_cube_seamless;
    memcpy(v->buf_fmt, k->buf_fmt, sizeof(k->buf_fmt));
 }
 

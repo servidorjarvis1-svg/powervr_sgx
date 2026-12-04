@@ -585,8 +585,15 @@ sgx_tex_size(const struct pipe_resource *prsc)
       return vol_offset(prsc, vol_levels(prsc));
    if (sgx_tex_raw32(prsc->format) > 1)
       return sgx_tex_raw32(prsc->format) * sgx_tex_plane_stride(prsc);
-   return prsc->array_size > 1 ? prsc->array_size * face_stride(prsc)
-                               : chain_offset(prsc, sgx_tex_dev_last(prsc) + 1);
+   if (prsc->array_size > 1) {
+      size_t size = prsc->array_size * face_stride(prsc);
+
+      /* a mipmapped cube's last face ends at the last byte of its last level;
+       * a sample's 2x2 fetch and the shader's four taps can reach past it */
+      return prsc->target == PIPE_TEXTURE_CUBE && prsc->last_level > 0
+                ? size + 4096 : size;
+   }
+   return chain_offset(prsc, sgx_tex_dev_last(prsc) + 1);
 }
 
 /* an R8 or RG8 texel (cbpp bytes) as the device stores it; alpha 0xff, or
@@ -1301,7 +1308,6 @@ sgx_tex_cube_face_stride(const struct pipe_sampler_view *view)
 
    return sgx_tex_offset(prsc, 0, 1) - sgx_tex_offset(prsc, 0, 0);
 }
-
 /* sgx_tex_level_select's constants: T0, T1 and T3 of the view's base level
  * sampled alone, its last level counted from the base, and the address of
  * each level from the base on (SGX_K_NPOT) */

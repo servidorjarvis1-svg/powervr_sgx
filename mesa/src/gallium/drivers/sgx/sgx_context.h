@@ -274,6 +274,9 @@ struct sgx_pipe_shader {
    /* fragment: the units bound to a cube map whose side isn't a power of two,
     * sampled as one 2D texture a face (sgx_program.c lower_npot_cube) */
    uint32_t npot_cube;
+   /* of those, the ones whose sampler asks for seamless cube filtering and
+    * whose LINEAR filter the program makes with four taps across the faces */
+   uint32_t npot_cube_seamless;
    /* the format of the buffer texture bound to each unit, which texelFetch
     * unpacks (lower_tbo); PIPE_FORMAT_NONE: none, which reads 0 */
    uint16_t buf_fmt[PIPE_MAX_SAMPLERS];
