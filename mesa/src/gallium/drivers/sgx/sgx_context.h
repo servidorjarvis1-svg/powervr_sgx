@@ -278,12 +278,16 @@ struct sgx_pipe_shader {
    /* the units whose sampler has a LOD bias, MIN_LOD or MAX_LOD: this
     * variant's samples there take an explicit LOD (lower_lod_ctl) */
    uint32_t lod_ctl;
-   /* vertex: a variant adding the polygon offset's constant term to the
-    * position (lower_poly_offset) */
-   bool poly_off;
-   /* fragment: a variant computing the polygon offset and clamping its
-    * result, writing gl_FragDepth (add_poly_clamp) */
-   bool poly_clamp;
+    /* vertex: a variant adding the polygon offset's constant term to the
+     * position (lower_poly_offset) */
+    bool poly_off;
+    /* fragment: a variant computing the polygon offset and clamping its
+     * result, writing gl_FragDepth (add_poly_clamp) */
+    bool poly_clamp;
+    /* the units whose sampler has a LINEAR magnifier and a NEAREST in-level
+     * minifier with a mipmap mode: an explicit LOD at most 0.5 magnifies
+     * there, as dEQP's GLES2 reference does (lower_es2_mag) */
+    uint32_t es2_mag;
    /* the format of the buffer texture bound to each unit, which texelFetch
     * unpacks (lower_tbo); PIPE_FORMAT_NONE: none, which reads 0 */
    uint16_t buf_fmt[PIPE_MAX_SAMPLERS];
