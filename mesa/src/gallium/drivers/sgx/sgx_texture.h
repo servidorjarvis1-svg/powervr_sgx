@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "pipe/p_state.h"
+#include "util/u_math.h"
 
 struct sgx_context;
 struct sgx_resource;
@@ -73,8 +74,29 @@ bool sgx_tex_uses_cube0(const struct pipe_sampler_view *view,
 /* T3's volume depth - 1 (TEX.md section 14), which a sample's own T3 keeps */
 #define SGX_TEX_T3_DEPTH 0x7ffu
 
-/* the four DOUTT words for a view and sampler (docs/STATE.md section 5) */
+/* The four DOUTT words for a view and sampler (docs/STATE.md section 5) */
 void sgx_tex_words(const struct pipe_sampler_view *view,
                    const struct pipe_sampler_state *sampler, uint32_t t[4]);
+
+/* The same for one face of a cube map read as a 2D texture of its own: a
+ * non-power-of-two cube has no form the TPU samples (docs/TEX.md section 8),
+ * so each face is sampled as the linear 2D texture it is, its address moved
+ * to the face by the program (sgx_program.c lower_npot_cube).  Surfaces of a
+ * cube map are clamped at their edges whatever the sampler's wrap modes say
+ * (GL ES 2.0 3.7.4: a cube map has none), so the words say clamp, and there
+ * is no chain to mipmap through. */
+void sgx_tex_words_face(const struct pipe_sampler_view *view,
+                        const struct pipe_sampler_state *sampler,
+                        uint32_t t[4]);
+
+/* a cube map whose side is not a power of two: the sample is the program's
+ * (lower_npot_cube), not the cube layout's */
+static inline bool
+sgx_tex_npot_cube(const struct pipe_resource *prsc)
+{
+   return prsc && prsc->target == PIPE_TEXTURE_CUBE &&
+          (!util_is_power_of_two_nonzero(prsc->width0) ||
+           !util_is_power_of_two_nonzero(prsc->height0));
+}
 
 #endif

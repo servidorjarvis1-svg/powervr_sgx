@@ -74,6 +74,8 @@ static const struct debug_named_value sgx_drv_debug_options[] = {
     "3D textures up to 256 on a side, in the volume layout (docs/TEX.md section 14): until piglit and dEQP pass them"},
    {"tbo", SGX_DEBUG_TBO,
     "buffer textures (ARB_texture_buffer_object; with glsl130 only, as texelFetch takes an integer): each texel read with ld from the buffer's device copy (sgx_program.c lower_tbo), until they pass on a board"},
+   {"npotcube", SGX_DEBUG_NPOT_CUBE,
+    "a cube map whose side isn't a power of two sampled as one 2D texture a face (sgx_program.c lower_npot_cube), until dEQP's NPOT cube cases pass on a board"},
    {"cbf", SGX_DEBUG_CBF,
     "ARB_color_buffer_float, a GL 3.0 gate: Mesa clamps vertex and fragment colors in the shader when GL asks (compatibility contexts only), until piglit passes it on a board"},
    {"noocclusion", SGX_DEBUG_NO_OCCLUSION,
