@@ -2083,7 +2083,7 @@ lod_ctl_unit(const struct pipe_sampler_view *v,
  * in T3), and the level's address from the unit's table (SGX_K_NPOT) */
 static nir_def *
 npot_state(nir_builder *b, unsigned u, nir_def *l, bool strided, bool volume,
-           nir_def *layer_off)
+           nir_def *layer_off, unsigned plane)
 {
    unsigned base = SGX_K_NPOT + SGX_K_NPOT_N * u;
    nir_def *k = nir_load_uniform(b, 3, 32, nir_imm_int(b, 0), .base = base,
@@ -2127,6 +2127,16 @@ npot_state(nir_builder *b, unsigned u, nir_def *l, bool strided, bool volume,
     * layer stride on (lower_tex_array's SGX_K_TEXSTATE + 8) */
    if (layer_off)
       t2 = nir_iadd(b, t2, layer_off);
+   /* one F32 plane per channel (tex_r32x2 / x4): the level's address in
+    * plane 0, plus the plane stride for this dependent read's channel */
+   if (plane) {
+      nir_def *ps = nir_load_uniform(
+         b, 1, 32, nir_imm_int(b, 0),
+         .base = base + SGX_K_NPOT_PLANE, .range = 1,
+         .dest_type = nir_type_int32);
+
+      t2 = nir_iadd(b, t2, nir_imul_imm(b, ps, plane));
+   }
    return nir_vec4(b, t0, t1, t2, t3);
 }
 
@@ -2171,11 +2181,14 @@ npot_texel(nir_builder *b, nir_tex_instr *tex, nir_def *l0, nir_def *l1,
            nir_def *f, bool strided, bool volume, nir_def *layer_off)
 {
    unsigned u = tex->texture_index;
-   nir_def *a = npot_sample(b, tex, npot_state(b, u, l0, strided, volume, layer_off));
+   unsigned plane = (tex->backend_flags >> SGX_TEX_PLANE_SHIFT) & 3;
+   nir_def *a = npot_sample(
+      b, tex, npot_state(b, u, l0, strided, volume, layer_off, plane));
 
    if (!l1)
       return a;
-   nir_def *c = npot_sample(b, tex, npot_state(b, u, l1, strided, volume, layer_off));
+   nir_def *c = npot_sample(
+      b, tex, npot_state(b, u, l1, strided, volume, layer_off, plane));
 
    return nir_flrp(b, a, c,
                    nir_f2fN(b, nir_replicate(b, f, a->num_components),
@@ -2229,7 +2242,7 @@ npot_levels(nir_builder *b, nir_tex_instr *tex, nir_def *lod, bool quad_same,
             const struct sgx_pipe_shader *so)
 {
    unsigned u = tex->texture_index;
-   bool lin = so->npot_lin >> u & 1, strided = so->depth >> u & 1,
+   bool lin = so->npot_lin >> u & 1, strided = so->npot_word >> u & 1,
         volume = tex->sampler_dim == GLSL_SAMPLER_DIM_3D;
    bool float_texel = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
    nir_def *top = nir_load_uniform(b, 1, 32, nir_imm_int(b, 0),
@@ -3320,7 +3333,7 @@ struct tex_key {
    uint32_t snorm;
    uint32_t wrap_rep, wrap_mir;
    uint8_t compare[PIPE_MAX_SAMPLERS];
-   uint32_t dep_mip, lod_ctl, npot, npot_lin;
+   uint32_t dep_mip, lod_ctl, npot, npot_lin, npot_word;
    uint16_t buf_fmt[PIPE_MAX_SAMPLERS];
 };
 
@@ -3368,6 +3381,8 @@ tex_key_of(const nir_shader *nir, uint32_t dep_lod, bool ints,
           sgx_tex_level_select(v, samplers[unit])) {
          k->lod_ctl |= 1u << unit;
          k->npot |= 1u << unit;
+         if (sgx_tex_word32(v->format) && v->texture->target != PIPE_TEXTURE_3D)
+            k->npot_word |= 1u << unit;
          if (samplers[unit]->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
             k->npot_lin |= 1u << unit;
       }
@@ -3486,7 +3501,7 @@ tex_key_is(const struct sgx_pipe_shader *v, const struct tex_key *k)
           !memcmp(v->compare, k->compare, sizeof(k->compare)) &&
           !memcmp(v->swz, k->swz, sizeof(k->swz)) && v->dep_mip == k->dep_mip &&
           v->lod_ctl == k->lod_ctl && v->npot == k->npot &&
-          v->npot_lin == k->npot_lin &&
+          v->npot_lin == k->npot_lin && v->npot_word == k->npot_word &&
           !memcmp(v->buf_fmt, k->buf_fmt, sizeof(k->buf_fmt));
 }
 
@@ -3508,6 +3523,7 @@ tex_key_set(struct sgx_pipe_shader *v, const struct tex_key *k)
    v->lod_ctl = k->lod_ctl;
    v->npot = k->npot;
    v->npot_lin = k->npot_lin;
+   v->npot_word = k->npot_word;
    memcpy(v->buf_fmt, k->buf_fmt, sizeof(k->buf_fmt));
 }
 

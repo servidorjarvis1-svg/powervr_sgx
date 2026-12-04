@@ -1286,6 +1286,8 @@ fill_consts(struct sgx_context *ctx, mesa_shader_stage stage,
          word = view && ss && sgx_tex_level_select(view, ss)
                    ? sgx_tex_level_word(view, ss, w)
                    : 0;
+         if (view && w == SGX_K_NPOT_PLANE)
+            word = (uint32_t)sgx_tex_plane_stride(view->texture);
          raw = true;
       }
       if (k->k >= SGX_K_LEVELS && k->k < SGX_K_LEVELS + SGX_K_SIZE_UNITS) {

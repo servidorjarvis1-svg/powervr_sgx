@@ -102,7 +102,10 @@ static_assert(SGX_K_TEXSIZE + 2 * SGX_K_TEXSIZE_UNITS <= SGX_K_INSTANCE,
  * npot_levels) */
 #define SGX_K_NPOT        2384
 #define SGX_K_NPOT_N      16
-#define SGX_K_NPOT_LEVELS 12
+#define SGX_K_NPOT_LEVELS 11
+/* a planar word texture's bytes from one channel's plane to the next, at
+ * SGX_K_NPOT + 16u + 15 (npot_levels adds it to each level's address) */
+#define SGX_K_NPOT_PLANE  15
 #define SGX_K_NPOT_UNITS  16
 
 static_assert(SGX_MAX_VS_CONST_DWORDS <= SGX_K_TEXSIZE,
@@ -123,7 +126,8 @@ static_assert(SGX_K_LOD + 3 * SGX_K_LOD_UNITS <= SGX_K_TBO,
 static_assert(SGX_K_TBO + SGX_K_SIZE_UNITS <= SGX_K_NPOT &&
                  SGX_K_NPOT + SGX_K_NPOT_N * SGX_K_NPOT_UNITS <=
                     SGX_MAX_CONST_K &&
-                 4 + SGX_K_NPOT_LEVELS <= SGX_K_NPOT_N,
+                 4 + SGX_K_NPOT_LEVELS <= SGX_K_NPOT_PLANE &&
+                 SGX_K_NPOT_PLANE < SGX_K_NPOT_N,
               "the NPOT levels after the buffer textures, under the limit");
 
 /* a fragment program's dependent samples, and their texture state blocks
@@ -266,6 +270,9 @@ struct sgx_pipe_shader {
     * (sgx_tex_level_select, npot_levels), and the ones of them that blend
     * two levels (LINEAR_MIPMAP_*) */
    uint32_t npot, npot_lin;
+   /* of those, the units whose strided F32 rows need the level's pitch
+    * rebuilt (npot_state), as opposed to a volume's Morton cubes */
+   uint32_t npot_word;
    /* the format of the buffer texture bound to each unit, which texelFetch
     * unpacks (lower_tbo); PIPE_FORMAT_NONE: none, which reads 0 */
    uint16_t buf_fmt[PIPE_MAX_SAMPLERS];

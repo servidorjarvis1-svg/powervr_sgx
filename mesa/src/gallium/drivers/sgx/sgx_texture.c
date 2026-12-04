@@ -129,6 +129,17 @@ sgx_tex_format(enum pipe_format format)
    case PIPE_FORMAT_R16_FLOAT:
    case PIPE_FORMAT_R16G16_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   /* 16-bit integers and packed 10:10:10:2 have no sampler format: they are
+    * stored as F32 planes too (sgx_tex_raw32), exact up to 16 bits */
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16B16_SINT:
+   case PIPE_FORMAT_R16G16B16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R10G10B10A2_UINT:
    case PIPE_FORMAT_R11G11B10_FLOAT:
    case PIPE_FORMAT_R9G9B9E5_FLOAT:
    case PIPE_FORMAT_R10G10B10A2_UNORM:
@@ -151,19 +162,28 @@ sgx_tex_raw32(enum pipe_format format)
    case PIPE_FORMAT_R32_SINT:
    case PIPE_FORMAT_R32_FLOAT:
    case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16_UINT:
       return 1;
    case PIPE_FORMAT_R32G32_UINT:
    case PIPE_FORMAT_R32G32_SINT:
    case PIPE_FORMAT_R32G32_FLOAT:
    case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16_UINT:
       return 2;
    case PIPE_FORMAT_R32G32B32A32_UINT:
    case PIPE_FORMAT_R32G32B32A32_SINT:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R16G16B16_SINT:
+   case PIPE_FORMAT_R16G16B16_UINT:
    case PIPE_FORMAT_R11G11B10_FLOAT:
    case PIPE_FORMAT_R9G9B9E5_FLOAT:
    case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_R10G10B10A2_UINT:
       return 4;
    default:
       return 0;
@@ -575,6 +595,10 @@ sgx_tex_plane_stride(const struct pipe_resource *prsc)
 {
    if (sgx_tex_raw32(prsc->format) < 2)
       return 0;
+   /* a volume's planes are whole volumes: each channel's Morton-cubed
+    * chain follows the previous, on a page */
+   if (sgx_tex_volume(prsc))
+      return align64(vol_offset(prsc, vol_levels(prsc)), 4096);
    return align64(chain_offset(prsc, sgx_tex_dev_last(prsc) + 1), 4096);
 }
 
@@ -582,7 +606,9 @@ size_t
 sgx_tex_size(const struct pipe_resource *prsc)
 {
    if (sgx_tex_volume(prsc))
-      return vol_offset(prsc, vol_levels(prsc));
+      return sgx_tex_raw32(prsc->format) > 1
+                ? sgx_tex_raw32(prsc->format) * sgx_tex_plane_stride(prsc)
+                : vol_offset(prsc, vol_levels(prsc));
    if (sgx_tex_raw32(prsc->format) > 1)
       return sgx_tex_raw32(prsc->format) * sgx_tex_plane_stride(prsc);
    return prsc->array_size > 1 ? prsc->array_size * face_stride(prsc)
@@ -638,8 +664,11 @@ encode_rect(struct sgx_resource *res, unsigned level, const uint8_t *src,
    }
    if (sgx_tex_raw32(prsc->format)) {
       /* word c of each texel into plane c, an R32 row each or a twiddled
-       * level (sgx_tex_word_chain) */
-      size_t ps = sgx_tex_plane_stride(prsc);
+       * level (sgx_tex_word_chain).  A volume's box is a temporary holding
+       * one plane; encode_volume_scatter puts it in the volume's planes. */
+      size_t ps = sgx_tex_volume(prsc)
+                     ? depth_pitch(dev_width(prsc->format, w)) * 4
+                     : sgx_tex_plane_stride(prsc);
       unsigned n = sgx_tex_raw32(prsc->format);
       bool conv = sgx_tex_f32_conv(prsc->format);
 
@@ -787,7 +816,11 @@ encode_volume_slice(struct sgx_resource *res, unsigned level, unsigned z,
             h = u_minify(prsc->height0, level),
             d = u_minify(prsc->depth0, level);
    unsigned bpp = sgx_tex_bpp(prsc->format);
-   size_t pitch = (size_t)align(w, 8) * bpp;
+   /* a word format's slice is a temporary F32 plane on the depth pitch,
+    * not the 8-texel pitch of an 8/16-bit texel */
+   size_t pitch = (size_t)(sgx_tex_word32(prsc->format)
+                              ? depth_pitch(w) * 4
+                              : align(w, 8) * bpp);
    uint32_t tx[256], ty[256], tz[256];
    uint8_t *tmp, *dst;
 
@@ -795,20 +828,37 @@ encode_volume_slice(struct sgx_resource *res, unsigned level, unsigned z,
    y1 = MIN2(y1, h);
    if (z >= d || x0 >= x1 || y0 >= y1 || MAX3(w, h, d) > ARRAY_SIZE(tx))
       return;
-   tmp = malloc(pitch * h);
+   tmp = malloc(pitch * h * (sgx_tex_raw32(prsc->format)
+                                ? sgx_tex_raw32(prsc->format)
+                                : 1));
    if (!tmp)
       return;
    encode_box(res, level, z, tmp, x0, y0, x1, y1);
    vol_tables(w, h, d, tx, ty, tz);
-   dst = (uint8_t *)res->bo.map + vol_offset(prsc, level);
-   for (unsigned y = y0; y < y1; y++) {
-      const uint8_t *s = tmp + y * pitch;
-      uint32_t i = ty[y] + tz[z];
+   if (sgx_tex_raw32(prsc->format)) {
+      /* one F32 plane a channel (sgx_tex_plane_stride): the temporary's
+       * words are at x on the depth pitch, the volume's at the Morton index */
+      unsigned n = sgx_tex_raw32(prsc->format);
+      size_t ps = sgx_tex_plane_stride(prsc);
 
-      if (bpp == 4) {
-         for (unsigned x = x0; x < x1; x++)
-            memcpy(dst + (size_t)(i + tx[x]) * 4, s + (size_t)x * 4, 4);
-      } else {
+      for (unsigned c = 0; c < n; c++) {
+         uint8_t *p = (uint8_t *)res->bo.map + c * ps + vol_offset(prsc, level);
+
+         for (unsigned y = y0; y < y1; y++) {
+            const uint8_t *s = tmp + (size_t)c * pitch * h +
+                               (size_t)y * depth_pitch(w) * 4;
+            uint32_t i = ty[y] + tz[z];
+
+            for (unsigned x = x0; x < x1; x++)
+               memcpy(p + (size_t)(i + tx[x]) * 4, s + (size_t)x * 4, 4);
+         }
+      }
+   } else {
+      dst = (uint8_t *)res->bo.map + vol_offset(prsc, level);
+      for (unsigned y = y0; y < y1; y++) {
+         const uint8_t *s = tmp + y * pitch;
+         uint32_t i = ty[y] + tz[z];
+
          for (unsigned x = x0; x < x1; x++)
             memcpy(dst + (size_t)(i + tx[x]) * bpp, s + (size_t)x * bpp, bpp);
       }
@@ -1186,7 +1236,8 @@ sgx_tex_words(const struct pipe_sampler_view *view,
             t2.address = SGX_DEV_ADDR(res->bo.va + res->plane_offset);
       }
    }
-   if (sgx_tex_word32(prsc->format) && !chain) {
+   if (sgx_tex_word32(prsc->format) && !chain &&
+       (!volume || sgx_tex_raw32(prsc->format) > 1)) {
       /* rows of depth_pitch texels, strided as a render target is read
        * (16x16: T0 00060e00, T1 d200f00f), base level only; an RG32 or
        * RGBA32 texture's plane 0 (a read of channel c adds c planes,
@@ -1246,15 +1297,17 @@ sgx_tex_level_select(const struct pipe_sampler_view *view,
       return false;
    if (prsc->target == PIPE_TEXTURE_3D)
       return sgx_tex_volume(prsc) && !vol_pot(prsc) &&
-             !sgx_tex_word32(prsc->format);
+             sgx_tex_raw32(prsc->format) <= 1;
    /* A 2D array is a set of layers, each a 2D texture of its own at a layer
     * stride: the sampler has no chain across the layers to walk (it reads T3's
     * depth as 0 here), so a mipmapped view needs the program's level pick as
     * an NPOT 2D one does, whether the sides are powers of two or not.  The
     * program adds the layer's offset to each level's address (npot_levels).
-    * The planar word formats need their planes moved too: leave them out. */
+    * A single-plane word format's level pitch is rebuilt there too.  The
+    * multi-plane ones are left out: their channel planes still sample the
+    * level-0 texel on this driver. */
    if (prsc->target == PIPE_TEXTURE_2D_ARRAY)
-      return !sgx_tex_word32(prsc->format);
+      return sgx_tex_raw32(prsc->format) <= 1;
    if (prsc->target != PIPE_TEXTURE_2D)
       return false;
    if (sgx_tex_word32(prsc->format))

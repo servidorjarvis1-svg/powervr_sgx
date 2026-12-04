@@ -532,11 +532,12 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
     * volume's layer isn't done: TEX.md section 14) */
    case PIPE_TEXTURE_3D:
       return !(sgx_drv_debug & SGX_DEBUG_TEX3D) ||
-             (!(usage & PIPE_BIND_DEPTH_STENCIL) && !sgx_tex_word32(format) &&
-              !sgx_tex_raw32(format));
+             (!(usage & PIPE_BIND_DEPTH_STENCIL) &&
+              sgx_tex_raw32(format) <= 1);
    /* a 2D texture a layer at a layer stride, the program choosing the
     * layer's address (sgx_program.c lower_tex_array): with the native
-    * integers it needs; not the planar formats (a plane is a whole chain) */
+    * integers it needs; a multi-plane word format still has no array
+    * layout that its channel reads can use, so it stays unsupported */
    case PIPE_TEXTURE_2D_ARRAY:
    case PIPE_TEXTURE_1D_ARRAY: /* a 2D one a texel high (lower_1d) */
       return (sgx_drv_debug & SGX_DEBUG_GLSL130) && sgx_tex_raw32(format) < 2;
