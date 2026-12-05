@@ -593,6 +593,36 @@ lower_tex_array(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/* A planar read's state: lower_lod_ctl (npot_levels) and lower_tex_array
+ * built the sample's state before sgx_lower_tex split a tex_r32x2/x4 sample
+ * into one read per plane, so every clone carries plane 0's address in its
+ * texture_handle.  The explicit handle is what the sampler uses: adding the
+ * plane stride to the dependent state in fill_consts is not enough.  Fix the
+ * handle here, where the plane tag is known. */
+static bool
+planar_state(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   unsigned plane = (tex->backend_flags >> SGX_TEX_PLANE_SHIFT) & 3;
+   int hi = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+
+   if (!plane || hi < 0 || tex->texture_index >= SGX_K_NPOT_UNITS ||
+       tex->src[hi].src.ssa->num_components != 4)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *ps = nir_load_uniform(
+      b, 1, 32, nir_imm_int(b, 0),
+      .base = SGX_K_NPOT + SGX_K_NPOT_N * tex->texture_index +
+              SGX_K_NPOT_PLANE,
+      .range = 1, .dest_type = nir_type_int32);
+   nir_def *h = tex->src[hi].src.ssa;
+   nir_def *t2 = nir_iadd(b, nir_channel(b, h, 2), nir_imul_imm(b, ps, plane));
+
+   nir_src_rewrite(&tex->src[hi].src,
+                   nir_vec4(b, nir_channel(b, h, 0), nir_channel(b, h, 1), t2,
+                            nir_channel(b, h, 3)));
+   return true;
+}
+
 /* Without SGX_DEBUG=tex3d a 3D texture is one texel (max_texture_3d_levels
  * = 1), kept as a 1x1 2D texture
  * (sgx_resource), which every (s, t, r) reads whatever the wrap and filter:
@@ -2632,6 +2662,10 @@ compile_shader(struct sgx_context *ctx, struct sgx_pipe_shader *so,
       if (!vertex)
          nir_divergence_analysis(nir);
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_array,
+               nir_metadata_control_flow, NULL);
+      /* the arrays' explicit texture_handle is built above, before the
+       * r32x2/x4 split: give each plane clone's handle its own address */
+      NIR_PASS(_, nir, nir_shader_tex_pass, planar_state,
                nir_metadata_control_flow, NULL);
    }
    /* (a vertex program's sizes from its own units, fill_consts) */
