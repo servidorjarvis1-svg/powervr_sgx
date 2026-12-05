@@ -536,11 +536,12 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
               sgx_tex_raw32(format) <= 1);
    /* a 2D texture a layer at a layer stride, the program choosing the
     * layer's address (sgx_program.c lower_tex_array): with the native
-    * integers it needs; a multi-plane word format still has no array
-    * layout that its channel reads can use, so it stays unsupported */
+    * integers it needs.  A multi-plane word format is one plane per whole
+    * set of layers now (sgx_tex_plane_stride), the sampler adding the
+    * layer's stride and the channel's plane stride to the same address. */
    case PIPE_TEXTURE_2D_ARRAY:
    case PIPE_TEXTURE_1D_ARRAY: /* a 2D one a texel high (lower_1d) */
-      return (sgx_drv_debug & SGX_DEBUG_GLSL130) && sgx_tex_raw32(format) < 2;
+      return (sgx_drv_debug & SGX_DEBUG_GLSL130) != 0;
    default:
       return false;
    }

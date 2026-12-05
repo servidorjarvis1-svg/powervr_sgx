@@ -599,6 +599,13 @@ sgx_tex_plane_stride(const struct pipe_resource *prsc)
     * chain follows the previous, on a page */
    if (sgx_tex_volume(prsc))
       return align64(vol_offset(prsc, vol_levels(prsc)), 4096);
+   /* An array's plane is the whole set of layers, as a cube's is its six
+    * faces: encode_rect puts layer n's plane c at n * face_stride +
+    * c * ps, and lower_tex_array's layer offset plus the dependent read's
+    * plane offset address exactly that.  One layer's chain here would put
+    * plane 1 of a layer on top of plane 0 of the next. */
+   if (prsc->target == PIPE_TEXTURE_2D_ARRAY)
+      return align64(prsc->array_size * face_stride(prsc), 4096);
    return align64(chain_offset(prsc, sgx_tex_dev_last(prsc) + 1), 4096);
 }
 
