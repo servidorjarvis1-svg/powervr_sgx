@@ -2414,7 +2414,19 @@ npot_sample_at(nir_builder *b, nir_tex_instr *tex, nir_def *uv, nir_def *st)
    return &t->def;
 }
 
-/* one cube sample whose face may change inside a quad: the TPU takes a
+/* A quad's fourth face is extrapolated (quad_values' v10 + v01 - v00), so a
+ * quad straddling faces 5 and 0 gets 10 or -5.  All four samples execute,
+ * even the ones whose face can't match any pixel: their state's T2 would be
+ * outside the cube's six faces and the TPU faults on the page past the BO.
+ * Clamp the face BEFORE it becomes an address; a neighbour's extrapolated
+ * index falls back to the edge face, which is where the tap's texel is. */
+static nir_def *
+cube_face_clamp(nir_builder *b, nir_def *face)
+{
+   return nir_imin(b, nir_imax(b, face, nir_imm_int(b, 0)), nir_imm_int(b, 5));
+}
+
+/* a cube sample whose face may change inside a quad: the TPU takes a
  * sample's state from the quad's leader, so the four faces are made known to
  * all four pixels (quad_values, as lower_tex_array's layer) and each keeps
  * the sample of its own face */
@@ -2425,6 +2437,7 @@ npot_cube_sample_faces(nir_builder *b, nir_tex_instr *tex, nir_def *uv,
                        bool nearest)
 {
    unsigned u = tex->texture_index;
+   face = cube_face_clamp(b, face);
 
    if (!face_div || !fq)
       return npot_sample_at(b, tex, uv,
@@ -2433,6 +2446,7 @@ npot_cube_sample_faces(nir_builder *b, nir_tex_instr *tex, nir_def *uv,
    nir_def *res = NULL;
 
    for (unsigned q = 0; q < 4; q++) {
+      fq[q] = cube_face_clamp(b, fq[q]);
       nir_def *a = npot_sample_at(
          b, tex, uv,
          npot_state(b, u, l, strided, false, nir_imul(b, fq[q], stride),
@@ -2494,6 +2508,8 @@ npot_cube_base_sample(nir_builder *b, nir_tex_instr *tex, nir_def *uv,
                       nir_def *words, nir_def *face, nir_def *fq[4],
                       bool face_div, nir_def *stride, bool nearest)
 {
+   face = cube_face_clamp(b, face);
+
    if (!face_div || !fq)
       return npot_sample_at(b, tex, uv,
                             cube_base_state(b, words,
@@ -2504,7 +2520,7 @@ npot_cube_base_sample(nir_builder *b, nir_tex_instr *tex, nir_def *uv,
    for (unsigned q = 0; q < 4; q++) {
       nir_def *a = npot_sample_at(b, tex, uv,
                                   cube_base_state(b, words,
-                                                  nir_imul(b, fq[q], stride),
+                                                  nir_imul(b, cube_face_clamp(b, fq[q]), stride),
                                                   nearest));
 
       res = res ? nir_bcsel(b, nir_ieq(b, face, fq[q]), a, res) : a;

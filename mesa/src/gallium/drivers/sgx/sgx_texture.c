@@ -585,14 +585,8 @@ sgx_tex_size(const struct pipe_resource *prsc)
       return vol_offset(prsc, vol_levels(prsc));
    if (sgx_tex_raw32(prsc->format) > 1)
       return sgx_tex_raw32(prsc->format) * sgx_tex_plane_stride(prsc);
-   if (prsc->array_size > 1) {
-      size_t size = prsc->array_size * face_stride(prsc);
-
-      /* a mipmapped cube's last face ends at the last byte of its last level;
-       * a sample's 2x2 fetch and the shader's four taps can reach past it */
-      return prsc->target == PIPE_TEXTURE_CUBE && prsc->last_level > 0
-                ? size + 4096 : size;
-   }
+   if (prsc->array_size > 1)
+      return prsc->array_size * face_stride(prsc);
    return chain_offset(prsc, sgx_tex_dev_last(prsc) + 1);
 }
 
