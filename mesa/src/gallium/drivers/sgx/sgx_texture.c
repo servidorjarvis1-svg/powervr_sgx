@@ -1305,16 +1305,16 @@ sgx_tex_level_select(const struct pipe_sampler_view *view,
    if (prsc->target == PIPE_TEXTURE_3D)
       return sgx_tex_volume(prsc) && !vol_pot(prsc) &&
              sgx_tex_raw32(prsc->format) <= 1;
-   /* A 2D array is a set of layers, each a 2D texture of its own at a layer
+   /* a 2D array is a set of layers, each a 2D texture of its own at a layer
     * stride: the sampler has no chain across the layers to walk (it reads T3's
     * depth as 0 here), so a mipmapped view needs the program's level pick as
     * an NPOT 2D one does, whether the sides are powers of two or not.  The
     * program adds the layer's offset to each level's address (npot_levels).
-    * A single-plane word format's level pitch is rebuilt there too.  The
-    * multi-plane ones are left out: their channel planes still sample the
-    * level-0 texel on this driver. */
+    * A multi-plane word format's level table addresses plane 0 and the
+    * program adds this read's plane stride (SGX_K_NPOT_PLANE), just as the
+    * upload put channel c at c plane strides from each layer's level. */
    if (prsc->target == PIPE_TEXTURE_2D_ARRAY)
-      return sgx_tex_raw32(prsc->format) <= 1;
+      return true;
    if (prsc->target != PIPE_TEXTURE_2D)
       return false;
    if (sgx_tex_word32(prsc->format))
