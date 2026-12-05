@@ -532,8 +532,7 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
     * volume's layer isn't done: TEX.md section 14) */
    case PIPE_TEXTURE_3D:
       return !(sgx_drv_debug & SGX_DEBUG_TEX3D) ||
-             (!(usage & PIPE_BIND_DEPTH_STENCIL) &&
-              sgx_tex_raw32(format) <= 1);
+             !(usage & PIPE_BIND_DEPTH_STENCIL);
    /* a 2D texture a layer at a layer stride, the program choosing the
     * layer's address (sgx_program.c lower_tex_array): with the native
     * integers it needs.  A multi-plane word format is one plane per whole
