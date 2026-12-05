@@ -604,7 +604,10 @@ sgx_tex_plane_stride(const struct pipe_resource *prsc)
     * c * ps, and lower_tex_array's layer offset plus the dependent read's
     * plane offset address exactly that.  One layer's chain here would put
     * plane 1 of a layer on top of plane 0 of the next. */
-   if (prsc->target == PIPE_TEXTURE_2D_ARRAY)
+   /* packed RGB10_A2 keeps the old one-layer plane stride: its native
+    * chain mipmaps and its level-0 samples already passed on dev */
+   if (prsc->target == PIPE_TEXTURE_2D_ARRAY &&
+       prsc->format != PIPE_FORMAT_R10G10B10A2_UNORM)
       return align64(prsc->array_size * face_stride(prsc), 4096);
    return align64(chain_offset(prsc, sgx_tex_dev_last(prsc) + 1), 4096);
 }
@@ -1313,9 +1316,12 @@ sgx_tex_level_select(const struct pipe_sampler_view *view,
     * program adds the layer's offset to each level's address (npot_levels).
     * A multi-plane word format's level table addresses plane 0 and the
     * program adds this read's plane stride (SGX_K_NPOT_PLANE), just as the
-    * upload put channel c at c plane strides from each layer's level. */
+    * upload put channel c at c plane strides from each layer's level.
+    * Packed RGB10_A2 is the exception: its native chain mipmaps correctly
+    * already (the four filtering.2d_array.formats.rgb10_a2_*mipmap* cases
+    * regress if the program picks the level), so leave it on that path. */
    if (prsc->target == PIPE_TEXTURE_2D_ARRAY)
-      return true;
+      return prsc->format != PIPE_FORMAT_R10G10B10A2_UNORM;
    if (prsc->target != PIPE_TEXTURE_2D)
       return false;
    if (sgx_tex_word32(prsc->format))

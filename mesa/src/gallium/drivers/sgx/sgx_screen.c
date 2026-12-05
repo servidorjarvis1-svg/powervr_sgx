@@ -529,10 +529,15 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
     * Render targets answer as a 2D texture's: st picks GL_RGB 565's and
     * GL_RGBA 4444's format only among renderable ones, and checks a layer
     * attached to a framebuffer as a 2D texture anyway (rendering into a
-    * volume's layer isn't done: TEX.md section 14) */
+    * volume's layer isn't done: TEX.md section 14).
+    * Packed RGB10_A2 volumes keep the dev path (no 3D sampler view, as
+    * before the planar-volume work): its F32 planes sampled through the
+    * volume layout fail the filtering.3d.formats.rgb10_a2_* cases, which
+    * pass on the dev path, and one of them hangs the plain binary. */
    case PIPE_TEXTURE_3D:
       return !(sgx_drv_debug & SGX_DEBUG_TEX3D) ||
-             !(usage & PIPE_BIND_DEPTH_STENCIL);
+             (!(usage & PIPE_BIND_DEPTH_STENCIL) &&
+              format != PIPE_FORMAT_R10G10B10A2_UNORM);
    /* a 2D texture a layer at a layer stride, the program choosing the
     * layer's address (sgx_program.c lower_tex_array): with the native
     * integers it needs.  A multi-plane word format is one plane per whole
@@ -540,6 +545,9 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
     * layer's stride and the channel's plane stride to the same address. */
    case PIPE_TEXTURE_2D_ARRAY:
    case PIPE_TEXTURE_1D_ARRAY: /* a 2D one a texel high (lower_1d) */
+      if (format == PIPE_FORMAT_R10G10B10A2_UNORM)
+         return (sgx_drv_debug & SGX_DEBUG_GLSL130) &&
+                sgx_tex_raw32(format) < 2;
       return (sgx_drv_debug & SGX_DEBUG_GLSL130) != 0;
    default:
       return false;
