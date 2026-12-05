@@ -1305,8 +1305,7 @@ sgx_tex_level_select(const struct pipe_sampler_view *view,
        util_format_is_depth_or_stencil(prsc->format))
       return false;
    if (prsc->target == PIPE_TEXTURE_3D)
-      return sgx_tex_volume(prsc) && !vol_pot(prsc) &&
-             sgx_tex_raw32(prsc->format) <= 1;
+      return sgx_tex_volume(prsc) && !vol_pot(prsc);
    /* a 2D array is a set of layers, each a 2D texture of its own at a layer
     * stride: the sampler has no chain across the layers to walk (it reads T3's
     * depth as 0 here), so a mipmapped view needs the program's level pick as
