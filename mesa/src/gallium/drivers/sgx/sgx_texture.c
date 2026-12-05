@@ -673,8 +673,11 @@ encode_rect(struct sgx_resource *res, unsigned level, const uint8_t *src,
       /* word c of each texel into plane c, an R32 row each or a twiddled
        * level (sgx_tex_word_chain).  A volume's box is a temporary holding
        * one plane; encode_volume_scatter puts it in the volume's planes. */
+      /* a volume's temporary holds whole slices per plane: its channel c
+       * starts a slice on (encode_volume_slice reads it that way), while a
+       * 2D array's planes are whole sets of layers on the device */
       size_t ps = sgx_tex_volume(prsc)
-                     ? depth_pitch(dev_width(prsc->format, w)) * 4
+                     ? (size_t)depth_pitch(dev_width(prsc->format, w)) * 4 * h
                      : sgx_tex_plane_stride(prsc);
       unsigned n = sgx_tex_raw32(prsc->format);
       bool conv = sgx_tex_f32_conv(prsc->format);
